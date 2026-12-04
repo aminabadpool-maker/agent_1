@@ -95,4 +95,19 @@ int sculpt_handle_char(SculptScene *scene, char ch);
 
 void sculpt_run_tutorial_35s(SculptScene *scene);
 
+
+int sculpt_compute_bounds(const SculptScene *scene, SculptBox *out_box);
+float sculpt_surface_area(const SculptScene *scene);
+
+int sculpt_translate_active(SculptScene *scene, float dx, float dy, float dz);
+int sculpt_scale_active(SculptScene *scene, float sx, float sy, float sz);
+int sculpt_mirror_x(SculptScene *scene, float plane_x);
+
+int sculpt_spawn_grid(SculptScene *scene, int rows, int cols, float cell_size, float spacing);
+int sculpt_spawn_stairs(SculptScene *scene, int steps, float width, float step_h, float step_d);
+int sculpt_spawn_pillar(SculptScene *scene, int segments, float radius, float height, int rings);
+
+size_t sculpt_compact_tris(SculptScene *scene);
+int sculpt_export_obj(const SculptScene *scene, const char *path);
+
 #endif

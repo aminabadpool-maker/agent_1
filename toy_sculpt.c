@@ -497,3 +497,297 @@ void sculpt_run_tutorial_35s(SculptScene *scene) {
     size_t carved = sculpt_apply_cube(scene);
     printf("[30-40s] Step 4: Eraser cube trimmed %zu triangles (safe reset/undo ready).\n", carved);
 }
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static SculptVec3 sc_sub(SculptVec3 a, SculptVec3 b) {
+    SculptVec3 r = {a.x - b.x, a.y - b.y, a.z - b.z};
+    return r;
+}
+
+static SculptVec3 sc_cross(SculptVec3 a, SculptVec3 b) {
+    SculptVec3 r = {
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x
+    };
+    return r;
+}
+
+static float sc_len(SculptVec3 v) {
+    return sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+}
+
+static float sc_tri_area(SculptTri t) {
+    SculptVec3 e1 = sc_sub(t.b, t.a);
+    SculptVec3 e2 = sc_sub(t.c, t.a);
+    return 0.5f * sc_len(sc_cross(e1, e2));
+}
+
+static int sc_ensure_capacity(SculptScene *scene, size_t needed) {
+    if (!scene) return -1;
+    if (needed <= scene->capacity) return 0;
+
+    size_t next_cap = scene->capacity > 0 ? scene->capacity : 64;
+    while (next_cap < needed) {
+        if (next_cap > (size_t)-1 / 2) return -1;
+        next_cap *= 2;
+    }
+
+    SculptTri *grown = (SculptTri *)realloc(scene->tris, next_cap * sizeof(SculptTri));
+    if (!grown) return -1;
+
+    scene->tris = grown;
+    scene->capacity = next_cap;
+    return 0;
+}
+
+static int sc_append_tri(SculptScene *scene, SculptVec3 a, SculptVec3 b, SculptVec3 c, int active) {
+    if (!scene) return -1;
+    if (sc_ensure_capacity(scene, scene->count + 1) != 0) return -1;
+
+    scene->tris[scene->count].a = a;
+    scene->tris[scene->count].b = b;
+    scene->tris[scene->count].c = c;
+    scene->tris[scene->count].active = active ? 1 : 0;
+    scene->count++;
+    return 0;
+}
+
+int sculpt_compute_bounds(const SculptScene *scene, SculptBox *out_box) {
+    if (!scene || !out_box || !scene->tris || scene->count == 0) return -1;
+
+    int found = 0;
+    SculptBox b = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (size_t i = 0; i < scene->count; ++i) {
+        if (!scene->tris[i].active) continue;
+        const SculptVec3 pts[3] = {scene->tris[i].a, scene->tris[i].b, scene->tris[i].c};
+        for (int p = 0; p < 3; ++p) {
+            if (!found) {
+                b.min_x = b.max_x = pts[p].x;
+                b.min_y = b.max_y = pts[p].y;
+                b.min_z = b.max_z = pts[p].z;
+                found = 1;
+            } else {
+                if (pts[p].x < b.min_x) b.min_x = pts[p].x;
+                if (pts[p].x > b.max_x) b.max_x = pts[p].x;
+                if (pts[p].y < b.min_y) b.min_y = pts[p].y;
+                if (pts[p].y > b.max_y) b.max_y = pts[p].y;
+                if (pts[p].z < b.min_z) b.min_z = pts[p].z;
+                if (pts[p].z > b.max_z) b.max_z = pts[p].z;
+            }
+        }
+    }
+
+    if (!found) return -1;
+    *out_box = b;
+    return 0;
+}
+
+float sculpt_surface_area(const SculptScene *scene) {
+    if (!scene || !scene->tris || scene->count == 0) return 0.0f;
+
+    float total = 0.0f;
+    for (size_t i = 0; i < scene->count; ++i) {
+        if (scene->tris[i].active) {
+            total += sc_tri_area(scene->tris[i]);
+        }
+    }
+    return total;
+}
+
+int sculpt_translate_active(SculptScene *scene, float dx, float dy, float dz) {
+    if (!scene || !scene->tris || scene->count == 0) return -1;
+    if (sculpt_checkpoint(scene) != 0) return -1;
+
+    for (size_t i = 0; i < scene->count; ++i) {
+        if (!scene->tris[i].active) continue;
+        scene->tris[i].a.x += dx; scene->tris[i].a.y += dy; scene->tris[i].a.z += dz;
+        scene->tris[i].b.x += dx; scene->tris[i].b.y += dy; scene->tris[i].b.z += dz;
+        scene->tris[i].c.x += dx; scene->tris[i].c.y += dy; scene->tris[i].c.z += dz;
+    }
+
+    scene->last_box.min_x += dx; scene->last_box.max_x += dx;
+    scene->last_box.min_y += dy; scene->last_box.max_y += dy;
+    scene->last_box.min_z += dz; scene->last_box.max_z += dz;
+    return 0;
+}
+
+int sculpt_scale_active(SculptScene *scene, float sx, float sy, float sz) {
+    if (!scene || !scene->tris || scene->count == 0) return -1;
+    if (fabsf(sx) < 1e-5f || fabsf(sy) < 1e-5f || fabsf(sz) < 1e-5f) return -1;
+
+    SculptBox bounds;
+    if (sculpt_compute_bounds(scene, &bounds) != 0) return -1;
+    if (sculpt_checkpoint(scene) != 0) return -1;
+
+    float cx = 0.5f * (bounds.min_x + bounds.max_x);
+    float cy = 0.5f * (bounds.min_y + bounds.max_y);
+    float cz = 0.5f * (bounds.min_z + bounds.max_z);
+
+    for (size_t i = 0; i < scene->count; ++i) {
+        if (!scene->tris[i].active) continue;
+        SculptTri *t = &scene->tris[i];
+        t->a.x = cx + (t->a.x - cx) * sx;
+        t->a.y = cy + (t->a.y - cy) * sy;
+        t->a.z = cz + (t->a.z - cz) * sz;
+
+        t->b.x = cx + (t->b.x - cx) * sx;
+        t->b.y = cy + (t->b.y - cy) * sy;
+        t->b.z = cz + (t->b.z - cz) * sz;
+
+        t->c.x = cx + (t->c.x - cx) * sx;
+        t->c.y = cy + (t->c.y - cy) * sy;
+        t->c.z = cz + (t->c.z - cz) * sz;
+    }
+    return 0;
+}
+
+int sculpt_mirror_x(SculptScene *scene, float plane_x) {
+    if (!scene || !scene->tris || scene->count == 0) return -1;
+    size_t original_count = scene->count;
+    if (original_count == 0) return -1;
+    if (sculpt_checkpoint(scene) != 0) return -1;
+
+    for (size_t i = 0; i < original_count; ++i) {
+        if (!scene->tris[i].active) continue;
+        SculptVec3 ma = scene->tris[i].a;
+        SculptVec3 mb = scene->tris[i].b;
+        SculptVec3 mc = scene->tris[i].c;
+
+        ma.x = 2.0f * plane_x - ma.x;
+        mb.x = 2.0f * plane_x - mb.x;
+        mc.x = 2.0f * plane_x - mc.x;
+
+        /* Flip winding order (swap b and c) to preserve outward normals */
+        if (sc_append_tri(scene, ma, mc, mb, 1) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int sculpt_spawn_grid(SculptScene *scene, int rows, int cols, float cell_size, float spacing) {
+    if (!scene) return -1;
+    if (rows < 1) rows = 1;
+    if (rows > 32) rows = 32;
+    if (cols < 1) cols = 1;
+    if (cols > 32) cols = 32;
+    if (cell_size <= 0.02f) cell_size = 0.25f;
+    if (spacing < 0.0f) spacing = 0.0f;
+
+    if (sculpt_checkpoint(scene) != 0) return -1;
+
+    float step = cell_size + spacing;
+    float half = 0.5f * cell_size;
+
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            float x = (float)c * step;
+            float z = (float)r * step;
+            SculptBox box = {x - half, x + half, -half, half, z - half, z + half};
+            scene->last_box = box;
+            if (sculpt_add_box(scene, box) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+int sculpt_spawn_stairs(SculptScene *scene, int steps, float width, float step_h, float step_d) {
+    if (!scene) return -1;
+    if (steps < 1) steps = 1;
+    if (steps > 64) steps = 64;
+    if (width <= 0.05f) width = 1.0f;
+    if (step_h <= 0.02f) step_h = 0.2f;
+    if (step_d <= 0.02f) step_d = 0.3f;
+
+    if (sculpt_checkpoint(scene) != 0) return -1;
+
+    float half_w = 0.5f * width;
+    for (int i = 0; i < steps; ++i) {
+        float top_y = (float)(i + 1) * step_h;
+        float z_max = -((float)i * step_d);
+        float z_min = z_max - step_d;
+        SculptBox step_box = {-half_w, half_w, 0.0f, top_y, z_min, z_max};
+        scene->last_box = step_box;
+        if (sculpt_add_box(scene, step_box) != 0) return -1;
+    }
+    return 0;
+}
+
+int sculpt_spawn_pillar(SculptScene *scene, int segments, float radius, float height, int rings) {
+    if (!scene) return -1;
+    if (segments < 4) segments = 8;
+    if (segments > 64) segments = 64;
+    if (radius <= 0.05f) radius = 0.5f;
+    if (height <= 0.05f) height = 2.0f;
+    if (rings < 1) rings = 1;
+    if (rings > 32) rings = 32;
+
+    if (sculpt_checkpoint(scene) != 0) return -1;
+
+    float ring_h = height / (float)rings;
+    float seg_w = (2.0f * 3.14159265f * radius) / (float)segments;
+    float half_t = 0.25f * seg_w;
+
+    for (int r = 0; r < rings; ++r) {
+        float y0 = (float)r * ring_h;
+        float y1 = y0 + ring_h;
+        for (int s = 0; s < segments; ++s) {
+            float angle = (2.0f * 3.14159265f * (float)s) / (float)segments;
+            float cx = cosf(angle) * radius;
+            float cz = sinf(angle) * radius;
+            SculptBox b = {cx - half_t, cx + half_t, y0, y1, cz - half_t, cz + half_t};
+            scene->last_box = b;
+            if (sculpt_add_box(scene, b) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+size_t sculpt_compact_tris(SculptScene *scene) {
+    if (!scene || !scene->tris || scene->count == 0) return 0;
+
+    size_t write_idx = 0;
+    size_t dropped = 0;
+    for (size_t i = 0; i < scene->count; ++i) {
+        if (scene->tris[i].active) {
+            if (write_idx != i) {
+                scene->tris[write_idx] = scene->tris[i];
+            }
+            write_idx++;
+        } else {
+            dropped++;
+        }
+    }
+    scene->count = write_idx;
+    return dropped;
+}
+
+int sculpt_export_obj(const SculptScene *scene, const char *path) {
+    if (!scene || !path || path[0] == '\0' || !scene->tris) return -1;
+
+    FILE *fp = fopen(path, "w");
+    if (!fp) return -1;
+
+    fprintf(fp, "# toy_sculpt OBJ export\n");
+    fprintf(fp, "g sculpt_mesh\n");
+
+    size_t v_index = 1;
+    for (size_t i = 0; i < scene->count; ++i) {
+        if (!scene->tris[i].active) continue;
+        const SculptTri *t = &scene->tris[i];
+        fprintf(fp, "v %.6f %.6f %.6f\n", t->a.x, t->a.y, t->a.z);
+        fprintf(fp, "v %.6f %.6f %.6f\n", t->b.x, t->b.y, t->b.z);
+        fprintf(fp, "v %.6f %.6f %.6f\n", t->c.x, t->c.y, t->c.z);
+        fprintf(fp, "f %zu %zu %zu\n", v_index, v_index + 1, v_index + 2);
+        v_index += 3;
+    }
+
+    fclose(fp);
+    return 0;
+}
