@@ -560,11 +560,16 @@ static int sc_append_tri(SculptScene *scene, SculptVec3 a, SculptVec3 b, SculptV
 int sculpt_compute_bounds(const SculptScene *scene, SculptBox *out_box) {
     if (!scene || !out_box || !scene->tris || scene->count == 0) return -1;
 
+    int any_active = 0;
+    for (size_t i = 0; i < scene->count; ++i) {
+        if (scene->tris[i].active) { any_active = 1; break; }
+    }
+
     int found = 0;
     SculptBox b = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     for (size_t i = 0; i < scene->count; ++i) {
-        if (!scene->tris[i].active) continue;
+        if (any_active && !scene->tris[i].active) continue;
         const SculptVec3 pts[3] = {scene->tris[i].a, scene->tris[i].b, scene->tris[i].c};
         for (int p = 0; p < 3; ++p) {
             if (!found) {
@@ -749,13 +754,23 @@ int sculpt_spawn_pillar(SculptScene *scene, int segments, float radius, float he
     return 0;
 }
 
+static int sc_is_degenerate(SculptTri t) {
+    float ux = t.b.x - t.a.x, uy = t.b.y - t.a.y, uz = t.b.z - t.a.z;
+    float vx = t.c.x - t.a.x, vy = t.c.y - t.a.y, vz = t.c.z - t.a.z;
+    float cx = uy * vz - uz * vy;
+    float cy = uz * vx - ux * vz;
+    float cz = ux * vy - uy * vx;
+    float area2 = sqrtf(cx * cx + cy * cy + cz * cz);
+    return (!isfinite(area2) || area2 < 1e-12f) ? 1 : 0;
+}
+
 size_t sculpt_compact_tris(SculptScene *scene) {
     if (!scene || !scene->tris || scene->count == 0) return 0;
 
     size_t write_idx = 0;
     size_t dropped = 0;
     for (size_t i = 0; i < scene->count; ++i) {
-        if (scene->tris[i].active) {
+        if (scene->tris[i].active && !sc_is_degenerate(scene->tris[i])) {
             if (write_idx != i) {
                 scene->tris[write_idx] = scene->tris[i];
             }
