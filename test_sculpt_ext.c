@@ -12,7 +12,7 @@ int main(void) {
     sculpt_add_box(&sc, base_box);
 
     sculpt_spawn_grid(&sc, 3, 3, 0.6f, 0.15f);
-    sculpt_spawn_pillar(&sc, 4, 0.25f, 0.35f);
+    sculpt_spawn_pillar(&sc, 6, 0.25f, 0.80f, 3);
     sculpt_spawn_stairs(&sc, 2, 0.8f, 0.2f, 0.25f);
     sculpt_mirror_x(&sc, 1.5f);
     sculpt_translate_active(&sc, 0.0f, 0.05f, 0.0f);
