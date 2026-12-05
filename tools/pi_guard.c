@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/statvfs.h>
 #include "safe_batch.h"
 
 static uint64_t read_avail_ram_mb(void) {
@@ -18,12 +19,26 @@ static uint64_t read_avail_ram_mb(void) {
     return avail_kb / 1024ULL;
 }
 
-#include <sys/statvfs.h>
-static uint64_t read_free_disk_mb(const char *path) {
+static uint64_t stat_free_mb(const char *p) {
+    if (!p || !p[0]) return 0;
     struct statvfs st;
-    if (!path || statvfs(path, &st) != 0) return 0;
+    if (statvfs(p, &st) != 0) return 0;
     uint64_t free_bytes = (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
     return free_bytes / (1024ULL * 1024ULL);
+}
+
+static uint64_t read_free_disk_mb(const char *path) {
+    uint64_t mb = stat_free_mb(path);
+    if (mb > 0) return mb;
+
+    mb = stat_free_mb(".");
+    if (mb > 0) return mb;
+
+    const char *tmpdir = getenv("TMPDIR");
+    mb = stat_free_mb(tmpdir);
+    if (mb > 0) return mb;
+
+    return 0;
 }
 
 static double read_temp_c(void) {

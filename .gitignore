@@ -26,3 +26,6 @@ tools/*
 !tools/*.h
 !tools/*.sh
 !tools/*/
+stress_out/
+sculpt_out.obj
+*.bak
