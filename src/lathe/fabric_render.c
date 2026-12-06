@@ -92,6 +92,29 @@ typedef struct {
     int status;
 } BandWorkerArgs;
 
+typedef struct RenderPool RenderPool;
+
+typedef struct {
+    RenderPool *pool;
+    uint32_t tid;
+} WorkerCtx;
+
+struct RenderPool {
+    pthread_mutex_t mtx;
+    pthread_cond_t work_cond;
+    pthread_cond_t done_cond;
+    pthread_t spawned[MAX_RENDER_THREADS];
+    WorkerCtx ctx[MAX_RENDER_THREADS];
+    BandWorkerArgs args[MAX_RENDER_THREADS];
+    uint8_t spawned_flag[MAX_RENDER_THREADS];
+    uint32_t active_threads;
+    uint32_t worker_count;
+    uint32_t completed_workers;
+    uint64_t epoch;
+    int shutdown;
+    int initialized;
+};
+
 static int is_finite_f(float x) {
     return isfinite(x) ? 1 : 0;
 }
@@ -704,13 +727,122 @@ static int rasterize_band(const BandWorkerArgs *w) {
     return 0;
 }
 
-static void *band_worker_entry(void *arg) {
-    BandWorkerArgs *w = (BandWorkerArgs *)arg;
-    w->status = rasterize_band(w);
+static void *pool_worker_loop(void *raw_ctx) {
+    WorkerCtx *wctx = (WorkerCtx *)raw_ctx;
+    RenderPool *pool = wctx->pool;
+    uint32_t tid = wctx->tid;
+    uint64_t seen_epoch = 0;
+
+    for (;;) {
+        pthread_mutex_lock(&pool->mtx);
+        while (!pool->shutdown && pool->epoch == seen_epoch) {
+            pthread_cond_wait(&pool->work_cond, &pool->mtx);
+        }
+        if (pool->shutdown) {
+            pthread_mutex_unlock(&pool->mtx);
+            break;
+        }
+        seen_epoch = pool->epoch;
+        BandWorkerArgs local_args = pool->args[tid];
+        pthread_mutex_unlock(&pool->mtx);
+
+        int rc = rasterize_band(&local_args);
+
+        pthread_mutex_lock(&pool->mtx);
+        pool->args[tid].status = rc;
+        pool->completed_workers++;
+        if (pool->completed_workers >= pool->worker_count) {
+            pthread_cond_signal(&pool->done_cond);
+        }
+        pthread_mutex_unlock(&pool->mtx);
+    }
+
     return NULL;
 }
 
-static int render_lathe_zbuffer_camera(
+static int render_pool_init(RenderPool *pool, uint32_t requested_threads, uint32_t fb_height) {
+    if (!pool || requested_threads == 0 || requested_threads > MAX_RENDER_THREADS || fb_height == 0) {
+        return -1;
+    }
+    memset(pool, 0, sizeof(*pool));
+
+    if (pthread_mutex_init(&pool->mtx, NULL) != 0) {
+        return -2;
+    }
+    if (pthread_cond_init(&pool->work_cond, NULL) != 0) {
+        pthread_mutex_destroy(&pool->mtx);
+        return -3;
+    }
+    if (pthread_cond_init(&pool->done_cond, NULL) != 0) {
+        pthread_cond_destroy(&pool->work_cond);
+        pthread_mutex_destroy(&pool->mtx);
+        return -4;
+    }
+
+    uint32_t active = requested_threads;
+    if (active > fb_height) {
+        active = fb_height;
+    }
+    if (active == 0) {
+        active = 1;
+    }
+
+    pool->active_threads = active;
+    pool->worker_count = (active > 1u) ? (active - 1u) : 0u;
+    pool->completed_workers = 0;
+    pool->epoch = 0;
+    pool->shutdown = 0;
+
+    for (uint32_t w_idx = 0; w_idx < pool->worker_count; ++w_idx) {
+        uint32_t tid = w_idx + 1u;
+        pool->ctx[tid].pool = pool;
+        pool->ctx[tid].tid = tid;
+        if (pthread_create(&pool->spawned[tid], NULL, pool_worker_loop, &pool->ctx[tid]) == 0) {
+            pool->spawned_flag[tid] = 1u;
+        } else {
+            pool->shutdown = 1;
+            pthread_cond_broadcast(&pool->work_cond);
+            for (uint32_t j = 1u; j < tid; ++j) {
+                if (pool->spawned_flag[j]) {
+                    pthread_join(pool->spawned[j], NULL);
+                }
+            }
+            pthread_cond_destroy(&pool->done_cond);
+            pthread_cond_destroy(&pool->work_cond);
+            pthread_mutex_destroy(&pool->mtx);
+            return -5;
+        }
+    }
+
+    pool->initialized = 1;
+    return 0;
+}
+
+static void render_pool_destroy(RenderPool *pool) {
+    if (!pool || !pool->initialized) {
+        return;
+    }
+
+    pthread_mutex_lock(&pool->mtx);
+    pool->shutdown = 1;
+    pthread_cond_broadcast(&pool->work_cond);
+    pthread_mutex_unlock(&pool->mtx);
+
+    for (uint32_t tid = 1u; tid < pool->active_threads; ++tid) {
+        if (pool->spawned_flag[tid]) {
+            pthread_join(pool->spawned[tid], NULL);
+            pool->spawned_flag[tid] = 0u;
+        }
+    }
+
+    pthread_cond_destroy(&pool->done_cond);
+    pthread_cond_destroy(&pool->work_cond);
+    pthread_mutex_destroy(&pool->mtx);
+    pool->initialized = 0;
+}
+
+static int render_lathe_zbuffer_pooled(
+    RenderPool *pool,
     const LatheMesh *mesh,
     const FabricTexture *tex,
     Framebuffer *fb,
@@ -722,14 +854,13 @@ static int render_lathe_zbuffer_camera(
     float cam_dist,
     float cam_y,
     float cam_pitch_rad,
-    float yaw_rad,
-    uint32_t thread_count
+    float yaw_rad
 ) {
-    if (!mesh || !tex || !fb || !scratch_cam_pos || !scratch_cam_nrm || cam_dist <= 0.5f ||
+    if (!pool || !pool->initialized || !mesh || !tex || !fb ||
+        !scratch_cam_pos || !scratch_cam_nrm || cam_dist <= 0.5f ||
         !is_finite_f(cam_y) || !is_finite_f(cam_pitch_rad) || !is_finite_f(yaw_rad) ||
         !is_finite_f(spec_strength) || spec_strength < 0.0f || spec_strength > 2.0f ||
-        !is_finite_f(light_tint.x) || !is_finite_f(light_tint.y) || !is_finite_f(light_tint.z) ||
-        thread_count == 0 || thread_count > MAX_RENDER_THREADS) {
+        !is_finite_f(light_tint.x) || !is_finite_f(light_tint.y) || !is_finite_f(light_tint.z)) {
         return -1;
     }
 
@@ -755,87 +886,58 @@ static int render_lathe_zbuffer_camera(
     float half_h = h * 0.5f;
     float fov_scale = 0.65f * (w < h ? w : h);
 
-    uint32_t active_threads = thread_count;
-    if (active_threads > fb->height) {
-        active_threads = fb->height;
-    }
-    if (active_threads == 0) {
-        active_threads = 1;
-    }
-
-    if (active_threads == 1) {
-        BandWorkerArgs single = {
-            .mesh = mesh,
-            .tex = tex,
-            .fb = fb,
-            .cam_pos = scratch_cam_pos,
-            .cam_nrm = scratch_cam_nrm,
-            .L = L,
-            .H = H,
-            .light_tint = light_tint,
-            .spec_strength = spec_strength,
-            .cam_dist = cam_dist,
-            .half_w = half_w,
-            .half_h = half_h,
-            .fov_scale = fov_scale,
-            .band_y0 = 0,
-            .band_y1 = (int32_t)fb->height - 1,
-            .status = 0
-        };
-        return rasterize_band(&single);
-    }
-
-    pthread_t threads[MAX_RENDER_THREADS];
-    BandWorkerArgs args[MAX_RENDER_THREADS];
-    uint8_t started[MAX_RENDER_THREADS];
-    memset(started, 0, sizeof(started));
-
-    uint32_t rows_per_band = fb->height / active_threads;
-    uint32_t rem_rows = fb->height % active_threads;
+    uint32_t active = pool->active_threads;
+    uint32_t rows_per_band = fb->height / active;
+    uint32_t rem_rows = fb->height % active;
     int32_t cur_y = 0;
-    int fail_code = 0;
 
-    for (uint32_t tid = 0; tid < active_threads; ++tid) {
+    for (uint32_t tid = 0; tid < active; ++tid) {
         uint32_t span = rows_per_band + (tid < rem_rows ? 1u : 0u);
         int32_t y_start = cur_y;
         int32_t y_end = cur_y + (int32_t)span - 1;
         cur_y += (int32_t)span;
 
-        args[tid].mesh = mesh;
-        args[tid].tex = tex;
-        args[tid].fb = fb;
-        args[tid].cam_pos = scratch_cam_pos;
-        args[tid].cam_nrm = scratch_cam_nrm;
-        args[tid].L = L;
-        args[tid].H = H;
-        args[tid].light_tint = light_tint;
-        args[tid].spec_strength = spec_strength;
-        args[tid].cam_dist = cam_dist;
-        args[tid].half_w = half_w;
-        args[tid].half_h = half_h;
-        args[tid].fov_scale = fov_scale;
-        args[tid].band_y0 = y_start;
-        args[tid].band_y1 = y_end;
-        args[tid].status = 0;
-
-        if (pthread_create(&threads[tid], NULL, band_worker_entry, &args[tid]) == 0) {
-            started[tid] = 1u;
-        } else {
-            args[tid].status = rasterize_band(&args[tid]);
-            if (args[tid].status != 0 && fail_code == 0) {
-                fail_code = args[tid].status;
-            }
-        }
+        pool->args[tid].mesh = mesh;
+        pool->args[tid].tex = tex;
+        pool->args[tid].fb = fb;
+        pool->args[tid].cam_pos = scratch_cam_pos;
+        pool->args[tid].cam_nrm = scratch_cam_nrm;
+        pool->args[tid].L = L;
+        pool->args[tid].H = H;
+        pool->args[tid].light_tint = light_tint;
+        pool->args[tid].spec_strength = spec_strength;
+        pool->args[tid].cam_dist = cam_dist;
+        pool->args[tid].half_w = half_w;
+        pool->args[tid].half_h = half_h;
+        pool->args[tid].fov_scale = fov_scale;
+        pool->args[tid].band_y0 = y_start;
+        pool->args[tid].band_y1 = y_end;
+        pool->args[tid].status = 0;
     }
 
-    for (uint32_t tid = 0; tid < active_threads; ++tid) {
-        if (started[tid]) {
-            pthread_join(threads[tid], NULL);
-        }
-        if (args[tid].status != 0 && fail_code == 0) {
-            fail_code = args[tid].status;
+    if (pool->worker_count == 0) {
+        return rasterize_band(&pool->args[0]);
+    }
+
+    pthread_mutex_lock(&pool->mtx);
+    pool->completed_workers = 0;
+    pool->epoch++;
+    pthread_cond_broadcast(&pool->work_cond);
+    pthread_mutex_unlock(&pool->mtx);
+
+    int main_status = rasterize_band(&pool->args[0]);
+
+    pthread_mutex_lock(&pool->mtx);
+    while (pool->completed_workers < pool->worker_count) {
+        pthread_cond_wait(&pool->done_cond, &pool->mtx);
+    }
+    int fail_code = main_status;
+    for (uint32_t tid = 1u; tid < active; ++tid) {
+        if (pool->args[tid].status != 0 && fail_code == 0) {
+            fail_code = pool->args[tid].status;
         }
     }
+    pthread_mutex_unlock(&pool->mtx);
 
     return fail_code;
 }
@@ -995,6 +1097,13 @@ int main(int argc, char **argv) {
         return 6;
     }
 
+    RenderPool pool;
+    if (render_pool_init(&pool, thread_count, fb.height) != 0) {
+        fprintf(stderr, "Render pool init failed\n");
+        arena_free(&arena);
+        return 6;
+    }
+
     Vec3 light_tint = {
         (float)l_r / 255.0f * 1.25f,
         (float)l_g / 255.0f * 1.25f,
@@ -1011,11 +1120,12 @@ int main(int argc, char **argv) {
         float cur_rad = cur_deg * (float)(M_PI / 180.0);
 
         fb_clear(&fb, 26u, 22u, 20u);
-        int r_rc = render_lathe_zbuffer_camera(
-            &mesh, &tex, &fb, cam_pos_cache, cam_nrm_cache,
-            light_dir, light_tint, spec_strength, cam_dist, cam_y, pitch_rad, cur_rad, thread_count);
+        int r_rc = render_lathe_zbuffer_pooled(
+            &pool, &mesh, &tex, &fb, cam_pos_cache, cam_nrm_cache,
+            light_dir, light_tint, spec_strength, cam_dist, cam_y, pitch_rad, cur_rad);
         if (r_rc != 0) {
             fprintf(stderr, "Frame %u render failed with code %d\n", f, r_rc);
+            render_pool_destroy(&pool);
             arena_free(&arena);
             return 7;
         }
@@ -1024,6 +1134,7 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < px_total; ++i) {
             if (!is_finite_f(fb.zbuf[i])) {
                 fprintf(stderr, "Non-finite zbuf at frame %u pixel %zu\n", f, i);
+                render_pool_destroy(&pool);
                 arena_free(&arena);
                 return 8;
             }
@@ -1033,6 +1144,7 @@ int main(int argc, char **argv) {
         }
         if (frame_shaded == 0) {
             fprintf(stderr, "Zero shaded pixels on frame %u\n", f);
+            render_pool_destroy(&pool);
             arena_free(&arena);
             return 9;
         }
@@ -1043,6 +1155,7 @@ int main(int argc, char **argv) {
             int n = snprintf(out_path, sizeof(out_path), "%s_%03u.ppm", ppm_prefix, f);
             if (n <= 0 || (size_t)n >= sizeof(out_path) || write_ppm_p6(&fb, out_path) != 0) {
                 fprintf(stderr, "Failed writing frame PPM %u\n", f);
+                render_pool_destroy(&pool);
                 arena_free(&arena);
                 return 10;
             }
@@ -1050,8 +1163,8 @@ int main(int argc, char **argv) {
     }
 
     double elapsed = now_sec() - t0;
-    printf("PTHREAD_OK | threads=%u style=%d profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
-           thread_count,
+    printf("POOL_OK | threads=%u style=%d profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
+           pool.active_threads,
            (int)weave_style,
            (int)profile_kind,
            frames,
@@ -1061,6 +1174,7 @@ int main(int argc, char **argv) {
            elapsed,
            (double)arena.offset / (1024.0 * 1024.0));
 
+    render_pool_destroy(&pool);
     arena_free(&arena);
     return 0;
 }
