@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -10,6 +11,8 @@
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+#define MAX_RENDER_THREADS 32u
 
 typedef enum {
     PROFILE_WAVE = 0,
@@ -69,6 +72,25 @@ typedef struct {
     uint32_t tri_count;
     double total_arc_length;
 } LatheMesh;
+
+typedef struct {
+    const LatheMesh *mesh;
+    const FabricTexture *tex;
+    Framebuffer *fb;
+    const Vec3 *cam_pos;
+    const Vec3 *cam_nrm;
+    Vec3 L;
+    Vec3 H;
+    Vec3 light_tint;
+    float spec_strength;
+    float cam_dist;
+    float half_w;
+    float half_h;
+    float fov_scale;
+    int32_t band_y0;
+    int32_t band_y1;
+    int status;
+} BandWorkerArgs;
 
 static int is_finite_f(float x) {
     return isfinite(x) ? 1 : 0;
@@ -551,77 +573,39 @@ static float edge_fn(float ax, float ay, float bx, float by, float cx, float cy)
     return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
 }
 
-static int render_lathe_zbuffer_camera(
-    const LatheMesh *mesh,
-    const FabricTexture *tex,
-    Framebuffer *fb,
-    Vec3 *scratch_cam_pos,
-    Vec3 *scratch_cam_nrm,
-    Vec3 light_dir,
-    Vec3 light_tint,
-    float spec_strength,
-    float cam_dist,
-    float cam_y,
-    float cam_pitch_rad,
-    float yaw_rad
-) {
-    if (!mesh || !tex || !fb || !scratch_cam_pos || !scratch_cam_nrm || cam_dist <= 0.5f ||
-        !is_finite_f(cam_y) || !is_finite_f(cam_pitch_rad) || !is_finite_f(yaw_rad) ||
-        !is_finite_f(spec_strength) || spec_strength < 0.0f || spec_strength > 2.0f ||
-        !is_finite_f(light_tint.x) || !is_finite_f(light_tint.y) || !is_finite_f(light_tint.z)) {
-        return -1;
-    }
+static int rasterize_band(const BandWorkerArgs *w) {
+    const LatheMesh *mesh = w->mesh;
+    const FabricTexture *tex = w->tex;
+    Framebuffer *fb = w->fb;
 
-    float cos_yaw = cosf(yaw_rad);
-    float sin_yaw = sinf(yaw_rad);
-    float cos_p = cosf(cam_pitch_rad);
-    float sin_p = sinf(cam_pitch_rad);
-
-    Vec3 L = vec3_norm(light_dir);
-    Vec3 V = vec3_norm((Vec3){0.0f, sin_p * 0.6f + 0.25f, cos_p});
-    Vec3 H = vec3_norm((Vec3){L.x + V.x, L.y + V.y, L.z + V.z});
-
-    for (uint32_t v_idx = 0; v_idx < mesh->vertex_count; ++v_idx) {
-        Vec3 wp = vec3_rot_y(mesh->positions[v_idx], cos_yaw, sin_yaw);
-        wp.y -= cam_y;
-        scratch_cam_pos[v_idx] = vec3_rot_x(wp, cos_p, sin_p);
-        scratch_cam_nrm[v_idx] = vec3_rot_x(vec3_rot_y(mesh->normals[v_idx], cos_yaw, sin_yaw), cos_p, sin_p);
-    }
-
-    float light_r = light_tint.x;
-    float light_g = light_tint.y;
-    float light_b = light_tint.z;
-
-    float w = (float)fb->width;
-    float h = (float)fb->height;
-    float half_w = w * 0.5f;
-    float half_h = h * 0.5f;
-    float fov_scale = 0.65f * (w < h ? w : h);
+    float light_r = w->light_tint.x;
+    float light_g = w->light_tint.y;
+    float light_b = w->light_tint.z;
 
     for (uint32_t t = 0; t < mesh->tri_count; ++t) {
         uint32_t i0 = mesh->tris[t].i0;
         uint32_t i1 = mesh->tris[t].i1;
         uint32_t i2 = mesh->tris[t].i2;
 
-        Vec3 c0_p = scratch_cam_pos[i0];
-        Vec3 c1_p = scratch_cam_pos[i1];
-        Vec3 c2_p = scratch_cam_pos[i2];
+        Vec3 c0_p = w->cam_pos[i0];
+        Vec3 c1_p = w->cam_pos[i1];
+        Vec3 c2_p = w->cam_pos[i2];
 
-        float z0 = c0_p.z + cam_dist;
-        float z1 = c1_p.z + cam_dist;
-        float z2 = c2_p.z + cam_dist;
+        float z0 = c0_p.z + w->cam_dist;
+        float z1 = c1_p.z + w->cam_dist;
+        float z2 = c2_p.z + w->cam_dist;
         if (z0 <= 0.1f || z1 <= 0.1f || z2 <= 0.1f) {
             continue;
         }
 
-        float sx0 = half_w + (c0_p.x * fov_scale) / z0;
-        float sy0 = half_h - (c0_p.y * fov_scale) / z0;
+        float sx0 = w->half_w + (c0_p.x * w->fov_scale) / z0;
+        float sy0 = w->half_h - (c0_p.y * w->fov_scale) / z0;
 
-        float sx1 = half_w + (c1_p.x * fov_scale) / z1;
-        float sy1 = half_h - (c1_p.y * fov_scale) / z1;
+        float sx1 = w->half_w + (c1_p.x * w->fov_scale) / z1;
+        float sy1 = w->half_h - (c1_p.y * w->fov_scale) / z1;
 
-        float sx2 = half_w + (c2_p.x * fov_scale) / z2;
-        float sy2 = half_h - (c2_p.y * fov_scale) / z2;
+        float sx2 = w->half_w + (c2_p.x * w->fov_scale) / z2;
+        float sy2 = w->half_h - (c2_p.y * w->fov_scale) / z2;
 
         float area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2);
         if (!is_finite_f(area) || fabsf(area) <= 1e-6f) {
@@ -634,15 +618,18 @@ static int render_lathe_zbuffer_camera(
         int32_t y1 = (int32_t)ceilf(fmaxf(sy0, fmaxf(sy1, sy2)));
 
         if (x0 < 0) x0 = 0;
-        if (y0 < 0) y0 = 0;
         if (x1 >= (int32_t)fb->width) x1 = (int32_t)fb->width - 1;
-        if (y1 >= (int32_t)fb->height) y1 = (int32_t)fb->height - 1;
+        if (y0 < w->band_y0) y0 = w->band_y0;
+        if (y1 > w->band_y1) y1 = w->band_y1;
+        if (x0 > x1 || y0 > y1) {
+            continue;
+        }
 
         float inv_area = 1.0f / area;
 
-        Vec3 n0 = scratch_cam_nrm[i0];
-        Vec3 n1 = scratch_cam_nrm[i1];
-        Vec3 n2 = scratch_cam_nrm[i2];
+        Vec3 n0 = w->cam_nrm[i0];
+        Vec3 n1 = w->cam_nrm[i1];
+        Vec3 n2 = w->cam_nrm[i2];
 
         Vec2 uv0 = mesh->uvs[i0];
         Vec2 uv1 = mesh->uvs[i1];
@@ -687,12 +674,12 @@ static int render_lathe_zbuffer_camera(
                     bw0 * n0.z + bw1 * n1.z + bw2 * n2.z
                 });
 
-                float ndotl = fabsf(vec3_dot(n, L));
+                float ndotl = fabsf(vec3_dot(n, w->L));
                 float spec = 0.0f;
-                if (spec_strength > 0.0f) {
-                    float ndoth = vec3_dot(n, H);
+                if (w->spec_strength > 0.0f) {
+                    float ndoth = vec3_dot(n, w->H);
                     if (ndoth > 0.0f) {
-                        spec = fast_pow28_f(ndoth) * spec_strength;
+                        spec = fast_pow28_f(ndoth) * w->spec_strength;
                     }
                 }
 
@@ -715,6 +702,142 @@ static int render_lathe_zbuffer_camera(
     }
 
     return 0;
+}
+
+static void *band_worker_entry(void *arg) {
+    BandWorkerArgs *w = (BandWorkerArgs *)arg;
+    w->status = rasterize_band(w);
+    return NULL;
+}
+
+static int render_lathe_zbuffer_camera(
+    const LatheMesh *mesh,
+    const FabricTexture *tex,
+    Framebuffer *fb,
+    Vec3 *scratch_cam_pos,
+    Vec3 *scratch_cam_nrm,
+    Vec3 light_dir,
+    Vec3 light_tint,
+    float spec_strength,
+    float cam_dist,
+    float cam_y,
+    float cam_pitch_rad,
+    float yaw_rad,
+    uint32_t thread_count
+) {
+    if (!mesh || !tex || !fb || !scratch_cam_pos || !scratch_cam_nrm || cam_dist <= 0.5f ||
+        !is_finite_f(cam_y) || !is_finite_f(cam_pitch_rad) || !is_finite_f(yaw_rad) ||
+        !is_finite_f(spec_strength) || spec_strength < 0.0f || spec_strength > 2.0f ||
+        !is_finite_f(light_tint.x) || !is_finite_f(light_tint.y) || !is_finite_f(light_tint.z) ||
+        thread_count == 0 || thread_count > MAX_RENDER_THREADS) {
+        return -1;
+    }
+
+    float cos_yaw = cosf(yaw_rad);
+    float sin_yaw = sinf(yaw_rad);
+    float cos_p = cosf(cam_pitch_rad);
+    float sin_p = sinf(cam_pitch_rad);
+
+    Vec3 L = vec3_norm(light_dir);
+    Vec3 V = vec3_norm((Vec3){0.0f, sin_p * 0.6f + 0.25f, cos_p});
+    Vec3 H = vec3_norm((Vec3){L.x + V.x, L.y + V.y, L.z + V.z});
+
+    for (uint32_t v_idx = 0; v_idx < mesh->vertex_count; ++v_idx) {
+        Vec3 wp = vec3_rot_y(mesh->positions[v_idx], cos_yaw, sin_yaw);
+        wp.y -= cam_y;
+        scratch_cam_pos[v_idx] = vec3_rot_x(wp, cos_p, sin_p);
+        scratch_cam_nrm[v_idx] = vec3_rot_x(vec3_rot_y(mesh->normals[v_idx], cos_yaw, sin_yaw), cos_p, sin_p);
+    }
+
+    float w = (float)fb->width;
+    float h = (float)fb->height;
+    float half_w = w * 0.5f;
+    float half_h = h * 0.5f;
+    float fov_scale = 0.65f * (w < h ? w : h);
+
+    uint32_t active_threads = thread_count;
+    if (active_threads > fb->height) {
+        active_threads = fb->height;
+    }
+    if (active_threads == 0) {
+        active_threads = 1;
+    }
+
+    if (active_threads == 1) {
+        BandWorkerArgs single = {
+            .mesh = mesh,
+            .tex = tex,
+            .fb = fb,
+            .cam_pos = scratch_cam_pos,
+            .cam_nrm = scratch_cam_nrm,
+            .L = L,
+            .H = H,
+            .light_tint = light_tint,
+            .spec_strength = spec_strength,
+            .cam_dist = cam_dist,
+            .half_w = half_w,
+            .half_h = half_h,
+            .fov_scale = fov_scale,
+            .band_y0 = 0,
+            .band_y1 = (int32_t)fb->height - 1,
+            .status = 0
+        };
+        return rasterize_band(&single);
+    }
+
+    pthread_t threads[MAX_RENDER_THREADS];
+    BandWorkerArgs args[MAX_RENDER_THREADS];
+    uint8_t started[MAX_RENDER_THREADS];
+    memset(started, 0, sizeof(started));
+
+    uint32_t rows_per_band = fb->height / active_threads;
+    uint32_t rem_rows = fb->height % active_threads;
+    int32_t cur_y = 0;
+    int fail_code = 0;
+
+    for (uint32_t tid = 0; tid < active_threads; ++tid) {
+        uint32_t span = rows_per_band + (tid < rem_rows ? 1u : 0u);
+        int32_t y_start = cur_y;
+        int32_t y_end = cur_y + (int32_t)span - 1;
+        cur_y += (int32_t)span;
+
+        args[tid].mesh = mesh;
+        args[tid].tex = tex;
+        args[tid].fb = fb;
+        args[tid].cam_pos = scratch_cam_pos;
+        args[tid].cam_nrm = scratch_cam_nrm;
+        args[tid].L = L;
+        args[tid].H = H;
+        args[tid].light_tint = light_tint;
+        args[tid].spec_strength = spec_strength;
+        args[tid].cam_dist = cam_dist;
+        args[tid].half_w = half_w;
+        args[tid].half_h = half_h;
+        args[tid].fov_scale = fov_scale;
+        args[tid].band_y0 = y_start;
+        args[tid].band_y1 = y_end;
+        args[tid].status = 0;
+
+        if (pthread_create(&threads[tid], NULL, band_worker_entry, &args[tid]) == 0) {
+            started[tid] = 1u;
+        } else {
+            args[tid].status = rasterize_band(&args[tid]);
+            if (args[tid].status != 0 && fail_code == 0) {
+                fail_code = args[tid].status;
+            }
+        }
+    }
+
+    for (uint32_t tid = 0; tid < active_threads; ++tid) {
+        if (started[tid]) {
+            pthread_join(threads[tid], NULL);
+        }
+        if (args[tid].status != 0 && fail_code == 0) {
+            fail_code = args[tid].status;
+        }
+    }
+
+    return fail_code;
 }
 
 static int write_ppm_p6(const Framebuffer *fb, const char *path) {
@@ -747,6 +870,7 @@ int main(int argc, char **argv) {
     uint32_t width = 640;
     uint32_t height = 640;
     uint32_t frames = 1;
+    uint32_t thread_count = 4;
     float yaw_deg = 0.0f;
     float cam_y = 2.0f;
     float cam_pitch_deg = 0.0f;
@@ -772,6 +896,8 @@ int main(int argc, char **argv) {
             height = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frames = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+            thread_count = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--yaw") == 0 && i + 1 < argc) {
             yaw_deg = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--cam-y") == 0 && i + 1 < argc) {
@@ -814,11 +940,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (frames == 0 || frames > 360 || !is_finite_f(yaw_deg) ||
-        !is_finite_f(cam_y) || !is_finite_f(cam_pitch_deg) ||
+    if (frames == 0 || frames > 360 || thread_count == 0 || thread_count > MAX_RENDER_THREADS ||
+        !is_finite_f(yaw_deg) || !is_finite_f(cam_y) || !is_finite_f(cam_pitch_deg) ||
         !is_finite_f(cam_dist) || cam_dist <= 0.5f ||
         !is_finite_f(spec_strength) || spec_strength < 0.0f || spec_strength > 2.0f) {
-        fprintf(stderr, "Invalid camera/frame/yaw/spec arguments\n");
+        fprintf(stderr, "Invalid camera/frame/threads/yaw/spec arguments\n");
         return 1;
     }
 
@@ -887,7 +1013,7 @@ int main(int argc, char **argv) {
         fb_clear(&fb, 26u, 22u, 20u);
         int r_rc = render_lathe_zbuffer_camera(
             &mesh, &tex, &fb, cam_pos_cache, cam_nrm_cache,
-            light_dir, light_tint, spec_strength, cam_dist, cam_y, pitch_rad, cur_rad);
+            light_dir, light_tint, spec_strength, cam_dist, cam_y, pitch_rad, cur_rad, thread_count);
         if (r_rc != 0) {
             fprintf(stderr, "Frame %u render failed with code %d\n", f, r_rc);
             arena_free(&arena);
@@ -924,7 +1050,8 @@ int main(int argc, char **argv) {
     }
 
     double elapsed = now_sec() - t0;
-    printf("FAST_PIXEL_OK | style=%d profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
+    printf("PTHREAD_OK | threads=%u style=%d profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
+           thread_count,
            (int)weave_style,
            (int)profile_kind,
            frames,
