@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+cd "$(dirname "$0")" || exit 1
 set -euo pipefail
 
 SRC_FILE="${1:-fabric_render.c}"
