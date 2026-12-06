@@ -181,6 +181,41 @@ static int parse_profile_kind(const char *name, ProfileKind *out_kind) {
     return -1;
 }
 
+static int parse_rgb_triplet(const char *spec, uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    if (!spec || !out_r || !out_g || !out_b) {
+        return -1;
+    }
+    unsigned int r = 0, g = 0, b = 0;
+    if (sscanf(spec, "%u,%u,%u", &r, &g, &b) != 3) {
+        return -1;
+    }
+    if (r > 255u || g > 255u || b > 255u) {
+        return -1;
+    }
+    *out_r = (uint8_t)r;
+    *out_g = (uint8_t)g;
+    *out_b = (uint8_t)b;
+    return 0;
+}
+
+static int parse_hex_color(const char *spec, uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    if (!spec || !out_r || !out_g || !out_b) {
+        return -1;
+    }
+    const char *p = (spec[0] == '#') ? (spec + 1) : spec;
+    if (strlen(p) != 6) {
+        return -1;
+    }
+    unsigned int hex = 0;
+    if (sscanf(p, "%6x", &hex) != 1) {
+        return -1;
+    }
+    *out_r = (uint8_t)((hex >> 16) & 0xFFu);
+    *out_g = (uint8_t)((hex >> 8) & 0xFFu);
+    *out_b = (uint8_t)(hex & 0xFFu);
+    return 0;
+}
+
 static void fill_profile(LatheProfilePoint *profile, size_t steps, ProfileKind kind) {
     for (size_t i = 0; i < steps; ++i) {
         float t = (steps > 1) ? ((float)i / (float)(steps - 1)) : 0.0f;
@@ -453,13 +488,15 @@ static int render_lathe_zbuffer_camera(
     const FabricTexture *tex,
     Framebuffer *fb,
     Vec3 light_dir,
+    Vec3 light_tint,
     float cam_dist,
     float cam_y,
     float cam_pitch_rad,
     float yaw_rad
 ) {
     if (!mesh || !tex || !fb || cam_dist <= 0.5f ||
-        !is_finite_f(cam_y) || !is_finite_f(cam_pitch_rad) || !is_finite_f(yaw_rad)) {
+        !is_finite_f(cam_y) || !is_finite_f(cam_pitch_rad) || !is_finite_f(yaw_rad) ||
+        !is_finite_f(light_tint.x) || !is_finite_f(light_tint.y) || !is_finite_f(light_tint.z)) {
         return -1;
     }
 
@@ -471,9 +508,9 @@ static int render_lathe_zbuffer_camera(
     Vec3 L = vec3_norm(light_dir);
     Vec3 V = vec3_norm((Vec3){0.0f, sin_p * 0.6f + 0.25f, cos_p});
 
-    const float light_r = 1.04f;
-    const float light_g = 0.96f;
-    const float light_b = 0.84f;
+    float light_r = light_tint.x;
+    float light_g = light_tint.y;
+    float light_b = light_tint.z;
 
     float w = (float)fb->width;
     float h = (float)fb->height;
@@ -638,6 +675,9 @@ int main(int argc, char **argv) {
     float cam_pitch_deg = 0.0f;
     float cam_dist = 4.8f;
     float weave_freq = 18.0f;
+    uint8_t l_r = 212u;
+    uint8_t l_g = 196u;
+    uint8_t l_b = 172u;
     ProfileKind profile_kind = PROFILE_WAVE;
     const char *ppm_prefix = NULL;
 
@@ -662,6 +702,16 @@ int main(int argc, char **argv) {
             cam_dist = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--weave") == 0 && i + 1 < argc) {
             weave_freq = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--light-rgb") == 0 && i + 1 < argc) {
+            if (parse_rgb_triplet(argv[++i], &l_r, &l_g, &l_b) != 0) {
+                fprintf(stderr, "Invalid --light-rgb (expected R,G,B in 0..255)\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--light-hex") == 0 && i + 1 < argc) {
+            if (parse_hex_color(argv[++i], &l_r, &l_g, &l_b) != 0) {
+                fprintf(stderr, "Invalid --light-hex (expected RRGGBB or #RRGGBB)\n");
+                return 1;
+            }
         } else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
             if (parse_profile_kind(argv[++i], &profile_kind) != 0) {
                 fprintf(stderr, "Unknown profile (use wave|vase|spool)\n");
@@ -718,6 +768,12 @@ int main(int argc, char **argv) {
         return 6;
     }
 
+    Vec3 light_tint = {
+        (float)l_r / 255.0f * 1.25f,
+        (float)l_g / 255.0f * 1.25f,
+        (float)l_b / 255.0f * 1.25f
+    };
+
     float pitch_rad = cam_pitch_deg * (float)(M_PI / 180.0);
     double t0 = now_sec();
     size_t px_total = (size_t)fb.width * (size_t)fb.height;
@@ -729,7 +785,7 @@ int main(int argc, char **argv) {
 
         fb_clear(&fb, 26u, 22u, 20u);
         int r_rc = render_lathe_zbuffer_camera(
-            &mesh, &tex, &fb, (Vec3){0.55f, 0.75f, 0.75f}, cam_dist, cam_y, pitch_rad, cur_rad);
+            &mesh, &tex, &fb, (Vec3){0.55f, 0.75f, 0.75f}, light_tint, cam_dist, cam_y, pitch_rad, cur_rad);
         if (r_rc != 0) {
             fprintf(stderr, "Frame %u render failed with code %d\n", f, r_rc);
             arena_free(&arena);
@@ -766,7 +822,10 @@ int main(int argc, char **argv) {
     }
 
     double elapsed = now_sec() - t0;
-    printf("PROFILE_RENDER_OK | profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
+    printf("LIGHT_RGB_OK | rgb=(%u,%u,%u) profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
+           (unsigned int)l_r,
+           (unsigned int)l_g,
+           (unsigned int)l_b,
            (int)profile_kind,
            frames,
            mesh.vertex_count,
