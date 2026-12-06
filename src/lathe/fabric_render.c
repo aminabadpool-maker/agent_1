@@ -17,6 +17,12 @@ typedef enum {
     PROFILE_SPOOL = 2
 } ProfileKind;
 
+typedef enum {
+    WEAVE_CLASSIC = 0,
+    WEAVE_TWILL = 1,
+    WEAVE_RIB = 2
+} WeaveStyle;
+
 typedef struct {
     float r;
     float y;
@@ -181,6 +187,25 @@ static int parse_profile_kind(const char *name, ProfileKind *out_kind) {
     return -1;
 }
 
+static int parse_weave_style(const char *name, WeaveStyle *out_style) {
+    if (!name || !out_style) {
+        return -1;
+    }
+    if (strcmp(name, "weave") == 0) {
+        *out_style = WEAVE_CLASSIC;
+        return 0;
+    }
+    if (strcmp(name, "twill") == 0) {
+        *out_style = WEAVE_TWILL;
+        return 0;
+    }
+    if (strcmp(name, "rib") == 0) {
+        *out_style = WEAVE_RIB;
+        return 0;
+    }
+    return -1;
+}
+
 static int parse_rgb_triplet(const char *spec, uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
     if (!spec || !out_r || !out_g || !out_b) {
         return -1;
@@ -213,6 +238,27 @@ static int parse_hex_color(const char *spec, uint8_t *out_r, uint8_t *out_g, uin
     *out_r = (uint8_t)((hex >> 16) & 0xFFu);
     *out_g = (uint8_t)((hex >> 8) & 0xFFu);
     *out_b = (uint8_t)(hex & 0xFFu);
+    return 0;
+}
+
+static int parse_vec3_triplet(const char *spec, Vec3 *out_v) {
+    if (!spec || !out_v) {
+        return -1;
+    }
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (sscanf(spec, "%f,%f,%f", &x, &y, &z) != 3) {
+        return -1;
+    }
+    if (!is_finite_f(x) || !is_finite_f(y) || !is_finite_f(z)) {
+        return -1;
+    }
+    float len2 = x * x + y * y + z * z;
+    if (len2 <= 1e-9f) {
+        return -1;
+    }
+    out_v->x = x;
+    out_v->y = y;
+    out_v->z = z;
     return 0;
 }
 
@@ -373,6 +419,7 @@ static int generate_weave_texture(
     uint32_t width,
     uint32_t height,
     float weave_freq,
+    WeaveStyle style,
     FabricTexture *out_tex
 ) {
     if (!arena || !out_tex || width < 8 || height < 8 || width > 4096 || height > 4096) {
@@ -400,10 +447,19 @@ static int generate_weave_texture(
             float weft_strand = 0.5f + 0.5f * cosf(weft_phase);
             float micro_grain = 0.5f + 0.5f * sinf((u * 8.0f + v * 8.0f) * weave_freq * (float)M_PI);
 
-            int checker = (((int)floorf(u * weave_freq)) + ((int)floorf(v * weave_freq))) & 1;
-            float strand_mix = (checker == 0)
-                ? (0.70f * warp_strand + 0.30f * weft_strand)
-                : (0.70f * weft_strand + 0.30f * warp_strand);
+            float strand_mix = 0.5f;
+            if (style == WEAVE_CLASSIC) {
+                int checker = (((int)floorf(u * weave_freq)) + ((int)floorf(v * weave_freq))) & 1;
+                strand_mix = (checker == 0)
+                    ? (0.70f * warp_strand + 0.30f * weft_strand)
+                    : (0.70f * weft_strand + 0.30f * warp_strand);
+            } else if (style == WEAVE_TWILL) {
+                float diag = 0.5f + 0.5f * cosf((u + v) * weave_freq * 2.0f * (float)M_PI);
+                strand_mix = 0.55f * diag + 0.25f * warp_strand + 0.20f * weft_strand;
+            } else {
+                float rib_wave = 0.5f + 0.5f * cosf(v * weave_freq * 3.0f * (float)M_PI);
+                strand_mix = 0.75f * rib_wave + 0.25f * warp_strand;
+            }
 
             float shade = 0.35f + 0.55f * strand_mix + 0.10f * micro_grain;
             if (shade < 0.0f) shade = 0.0f;
@@ -489,6 +545,7 @@ static int render_lathe_zbuffer_camera(
     Framebuffer *fb,
     Vec3 light_dir,
     Vec3 light_tint,
+    float spec_strength,
     float cam_dist,
     float cam_y,
     float cam_pitch_rad,
@@ -496,6 +553,7 @@ static int render_lathe_zbuffer_camera(
 ) {
     if (!mesh || !tex || !fb || cam_dist <= 0.5f ||
         !is_finite_f(cam_y) || !is_finite_f(cam_pitch_rad) || !is_finite_f(yaw_rad) ||
+        !is_finite_f(spec_strength) || spec_strength < 0.0f || spec_strength > 2.0f ||
         !is_finite_f(light_tint.x) || !is_finite_f(light_tint.y) || !is_finite_f(light_tint.z)) {
         return -1;
     }
@@ -617,7 +675,7 @@ static int render_lathe_zbuffer_camera(
                 float ndotl = fabsf(vec3_dot(n, L));
                 Vec3 H = vec3_norm((Vec3){L.x + V.x, L.y + V.y, L.z + V.z});
                 float ndoth = fmaxf(0.0f, vec3_dot(n, H));
-                float spec = powf(ndoth, 24.0f) * 0.18f;
+                float spec = powf(ndoth, 28.0f) * spec_strength;
 
                 float lit = 0.24f + 0.76f * ndotl;
                 float r_out = (tex_c.x * lit * light_r + spec * light_r) * 255.0f;
@@ -675,10 +733,13 @@ int main(int argc, char **argv) {
     float cam_pitch_deg = 0.0f;
     float cam_dist = 4.8f;
     float weave_freq = 18.0f;
+    float spec_strength = 0.18f;
+    Vec3 light_dir = {0.55f, 0.75f, 0.75f};
     uint8_t l_r = 212u;
     uint8_t l_g = 196u;
     uint8_t l_b = 172u;
     ProfileKind profile_kind = PROFILE_WAVE;
+    WeaveStyle weave_style = WEAVE_CLASSIC;
     const char *ppm_prefix = NULL;
 
     for (int i = 1; i < argc; ++i) {
@@ -702,6 +763,18 @@ int main(int argc, char **argv) {
             cam_dist = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--weave") == 0 && i + 1 < argc) {
             weave_freq = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--spec-strength") == 0 && i + 1 < argc) {
+            spec_strength = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--light-dir") == 0 && i + 1 < argc) {
+            if (parse_vec3_triplet(argv[++i], &light_dir) != 0) {
+                fprintf(stderr, "Invalid --light-dir (expected x,y,z with non-zero length)\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--weave-style") == 0 && i + 1 < argc) {
+            if (parse_weave_style(argv[++i], &weave_style) != 0) {
+                fprintf(stderr, "Unknown --weave-style (use weave|twill|rib)\n");
+                return 1;
+            }
         } else if (strcmp(argv[i], "--light-rgb") == 0 && i + 1 < argc) {
             if (parse_rgb_triplet(argv[++i], &l_r, &l_g, &l_b) != 0) {
                 fprintf(stderr, "Invalid --light-rgb (expected R,G,B in 0..255)\n");
@@ -724,8 +797,9 @@ int main(int argc, char **argv) {
 
     if (frames == 0 || frames > 360 || !is_finite_f(yaw_deg) ||
         !is_finite_f(cam_y) || !is_finite_f(cam_pitch_deg) ||
-        !is_finite_f(cam_dist) || cam_dist <= 0.5f) {
-        fprintf(stderr, "Invalid camera/frame/yaw arguments\n");
+        !is_finite_f(cam_dist) || cam_dist <= 0.5f ||
+        !is_finite_f(spec_strength) || spec_strength < 0.0f || spec_strength > 2.0f) {
+        fprintf(stderr, "Invalid camera/frame/yaw/spec arguments\n");
         return 1;
     }
 
@@ -747,7 +821,7 @@ int main(int argc, char **argv) {
     fill_profile(profile, profile_steps, profile_kind);
 
     FabricTexture tex;
-    if (generate_weave_texture(&arena, 512u, 512u, weave_freq, &tex) != 0) {
+    if (generate_weave_texture(&arena, 512u, 512u, weave_freq, weave_style, &tex) != 0) {
         fprintf(stderr, "Weave texture generation failed\n");
         arena_free(&arena);
         return 4;
@@ -785,7 +859,7 @@ int main(int argc, char **argv) {
 
         fb_clear(&fb, 26u, 22u, 20u);
         int r_rc = render_lathe_zbuffer_camera(
-            &mesh, &tex, &fb, (Vec3){0.55f, 0.75f, 0.75f}, light_tint, cam_dist, cam_y, pitch_rad, cur_rad);
+            &mesh, &tex, &fb, light_dir, light_tint, spec_strength, cam_dist, cam_y, pitch_rad, cur_rad);
         if (r_rc != 0) {
             fprintf(stderr, "Frame %u render failed with code %d\n", f, r_rc);
             arena_free(&arena);
@@ -822,10 +896,8 @@ int main(int argc, char **argv) {
     }
 
     double elapsed = now_sec() - t0;
-    printf("LIGHT_RGB_OK | rgb=(%u,%u,%u) profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
-           (unsigned int)l_r,
-           (unsigned int)l_g,
-           (unsigned int)l_b,
+    printf("REALISM_OK | style=%d profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
+           (int)weave_style,
            (int)profile_kind,
            frames,
            mesh.vertex_count,
