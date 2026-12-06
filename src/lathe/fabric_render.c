@@ -52,6 +52,7 @@ typedef struct {
 
 typedef struct {
     uint8_t *rgb;
+    uint8_t *relief;
     uint32_t width;
     uint32_t height;
 } FabricTexture;
@@ -66,6 +67,7 @@ typedef struct {
 typedef struct {
     const Vec3 *positions;
     const Vec3 *normals;
+    const float *cavity;
     const Vec2 *uvs;
     const TriIndices *tris;
     uint32_t vertex_count;
@@ -81,8 +83,12 @@ typedef struct {
     const Vec3 *cam_nrm;
     Vec3 L;
     Vec3 H;
+    Vec3 V;
     Vec3 light_tint;
     float spec_strength;
+    float ao_strength;
+    float weave_relief;
+    int aa_mode;
     float cam_dist;
     float half_w;
     float half_h;
@@ -117,6 +123,18 @@ struct RenderPool {
 
 static int is_finite_f(float x) {
     return isfinite(x) ? 1 : 0;
+}
+
+static float clamp01_f(float x) {
+    if (!is_finite_f(x) || x <= 0.0f) return 0.0f;
+    if (x >= 1.0f) return 1.0f;
+    return x;
+}
+
+static uint8_t to_u8_f(float x) {
+    if (!is_finite_f(x) || x <= 0.0f) return 0u;
+    if (x >= 255.0f) return 255u;
+    return (uint8_t)(x + 0.5f);
 }
 
 static int arena_init(Arena *a, size_t cap, size_t base_align) {
@@ -369,7 +387,8 @@ static int build_lathe_mesh(
     double *arc_s = (double *)arena_alloc_aligned(arena, profile_count * sizeof(double), 64);
     float *dr_ds_arr = (float *)arena_alloc_aligned(arena, profile_count * sizeof(float), 64);
     float *dy_ds_arr = (float *)arena_alloc_aligned(arena, profile_count * sizeof(float), 64);
-    if (!arc_s || !dr_ds_arr || !dy_ds_arr) {
+    float *ring_cav = (float *)arena_alloc_aligned(arena, profile_count * sizeof(float), 64);
+    if (!arc_s || !dr_ds_arr || !dy_ds_arr || !ring_cav) {
         return -2;
     }
 
@@ -401,6 +420,19 @@ static int build_lathe_mesh(
         }
     }
 
+    for (size_t i = 0; i < profile_count; ++i) {
+        size_t i_prev = (i == 0) ? 0 : (i - 1);
+        size_t i_next = (i + 1 == profile_count) ? (profile_count - 1) : (i + 1);
+        double ds = arc_s[i_next] - arc_s[i_prev];
+        float curv = 0.0f;
+        if (ds > 1e-9) {
+            curv = (float)(((double)dr_ds_arr[i_next] - (double)dr_ds_arr[i_prev]) / ds);
+        }
+        /* Concave inner/crevice pockets (curv > 0) get slightly darker cavity occlusion. */
+        float pocket = clamp01_f(0.5f + curv * 0.25f);
+        ring_cav[i] = pocket;
+    }
+
     uint32_t rings = (uint32_t)profile_count;
     uint32_t cols = radial_segments + 1;
     uint32_t vertex_count = rings * cols;
@@ -408,10 +440,11 @@ static int build_lathe_mesh(
 
     Vec3 *positions = (Vec3 *)arena_alloc_aligned(arena, (size_t)vertex_count * sizeof(Vec3), 64);
     Vec3 *normals = (Vec3 *)arena_alloc_aligned(arena, (size_t)vertex_count * sizeof(Vec3), 64);
+    float *cavity = (float *)arena_alloc_aligned(arena, (size_t)vertex_count * sizeof(float), 64);
     Vec2 *uvs = (Vec2 *)arena_alloc_aligned(arena, (size_t)vertex_count * sizeof(Vec2), 64);
     TriIndices *tris = (TriIndices *)arena_alloc_aligned(arena, (size_t)tri_count * sizeof(TriIndices), 64);
 
-    if (!positions || !normals || !uvs || !tris) {
+    if (!positions || !normals || !cavity || !uvs || !tris) {
         return -4;
     }
 
@@ -421,6 +454,7 @@ static int build_lathe_mesh(
         float v_coord = (float)((arc_s[r_idx] / total_len) * (double)v_tile_scale);
         float circ_factor = (float)((2.0 * M_PI * (double)radius) / total_len);
         float u_span = (circ_factor > 1e-4f) ? (circ_factor * u_tile_scale) : u_tile_scale;
+        float c_val = ring_cav[r_idx];
 
         for (uint32_t c_idx = 0; c_idx < cols; ++c_idx) {
             float t_norm = (float)c_idx / (float)radial_segments;
@@ -434,6 +468,7 @@ static int build_lathe_mesh(
             positions[v_id].z = radius * sin_t;
 
             normals[v_id] = lathe_analytical_normal(dr_ds_arr[r_idx], dy_ds_arr[r_idx], theta);
+            cavity[v_id] = c_val;
 
             uvs[v_id].u = t_norm * u_span;
             uvs[v_id].v = v_coord;
@@ -462,6 +497,7 @@ static int build_lathe_mesh(
 
     out_mesh->positions = positions;
     out_mesh->normals = normals;
+    out_mesh->cavity = cavity;
     out_mesh->uvs = uvs;
     out_mesh->tris = tris;
     out_mesh->vertex_count = vertex_count;
@@ -486,8 +522,10 @@ static int generate_weave_texture(
     }
 
     size_t byte_count = (size_t)width * (size_t)height * 3u;
+    size_t rel_count = (size_t)width * (size_t)height;
     uint8_t *buf = (uint8_t *)arena_alloc_aligned(arena, byte_count, 64);
-    if (!buf) {
+    uint8_t *rel = (uint8_t *)arena_alloc_aligned(arena, rel_count, 64);
+    if (!buf || !rel) {
         return -2;
     }
 
@@ -517,29 +555,39 @@ static int generate_weave_texture(
                 strand_mix = 0.75f * rib_wave + 0.25f * warp_strand;
             }
 
-            float shade = 0.35f + 0.55f * strand_mix + 0.10f * micro_grain;
-            if (shade < 0.0f) shade = 0.0f;
-            if (shade > 1.0f) shade = 1.0f;
+            float shade = clamp01_f(0.35f + 0.55f * strand_mix + 0.10f * micro_grain);
 
             float r_f = (0.88f * shade + 0.07f * warp_strand) * 255.0f;
             float g_f = (0.73f * shade + 0.05f * weft_strand) * 255.0f;
             float b_f = (0.50f * shade + 0.03f * micro_grain) * 255.0f;
 
-            size_t idx = ((size_t)y * (size_t)width + (size_t)x) * 3u;
-            buf[idx + 0u] = (uint8_t)(r_f > 255.0f ? 255.0f : (r_f < 0.0f ? 0.0f : r_f));
-            buf[idx + 1u] = (uint8_t)(g_f > 255.0f ? 255.0f : (g_f < 0.0f ? 0.0f : g_f));
-            buf[idx + 2u] = (uint8_t)(b_f > 255.0f ? 255.0f : (b_f < 0.0f ? 0.0f : b_f));
+            size_t px = (size_t)y * (size_t)width + (size_t)x;
+            size_t idx = px * 3u;
+            buf[idx + 0u] = to_u8_f(r_f);
+            buf[idx + 1u] = to_u8_f(g_f);
+            buf[idx + 2u] = to_u8_f(b_f);
+
+            float relief_val = clamp01_f(0.75f * strand_mix + 0.25f * micro_grain);
+            rel[px] = to_u8_f(relief_val * 255.0f);
         }
     }
 
     out_tex->rgb = buf;
+    out_tex->relief = rel;
     out_tex->width = width;
     out_tex->height = height;
     return 0;
 }
 
-static int sample_texture_strict(const FabricTexture *tex, float u, float v, Vec3 *out_rgb) {
-    if (!tex || !tex->rgb || !out_rgb || tex->width == 0 || tex->height == 0) {
+static int sample_texture_strict(
+    const FabricTexture *tex,
+    float u,
+    float v,
+    Vec3 *out_rgb,
+    float *out_relief
+) {
+    if (!tex || !tex->rgb || !tex->relief || !out_rgb || !out_relief ||
+        tex->width == 0 || tex->height == 0) {
         return -1;
     }
     if (!is_finite_f(u) || !is_finite_f(v)) {
@@ -559,10 +607,12 @@ static int sample_texture_strict(const FabricTexture *tex, float u, float v, Vec
     if (y >= tex->height) y = tex->height - 1u;
 
     const float inv_255 = 1.0f / 255.0f;
-    size_t idx = ((size_t)y * (size_t)tex->width + (size_t)x) * 3u;
+    size_t px = (size_t)y * (size_t)tex->width + (size_t)x;
+    size_t idx = px * 3u;
     out_rgb->x = (float)tex->rgb[idx + 0u] * inv_255;
     out_rgb->y = (float)tex->rgb[idx + 1u] * inv_255;
     out_rgb->z = (float)tex->rgb[idx + 2u] * inv_255;
+    *out_relief = (float)tex->relief[px] * inv_255;
     return 0;
 }
 
@@ -596,14 +646,99 @@ static float edge_fn(float ax, float ay, float bx, float by, float cx, float cy)
     return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
 }
 
+static int shade_sample(
+    const BandWorkerArgs *w,
+    float cx,
+    float cy,
+    float sx0, float sy0, float z0,
+    float sx1, float sy1, float z1,
+    float sx2, float sy2, float z2,
+    float inv_area,
+    Vec3 n0, Vec3 n1, Vec3 n2,
+    float c0, float c1, float c2,
+    Vec2 uv0, Vec2 uv1, Vec2 uv2,
+    float *out_depth,
+    Vec3 *out_rgb
+) {
+    float bw0 = edge_fn(sx1, sy1, sx2, sy2, cx, cy) * inv_area;
+    float bw1 = edge_fn(sx2, sy2, sx0, sy0, cx, cy) * inv_area;
+    float bw2 = 1.0f - bw0 - bw1;
+
+    int inside = ((bw0 >= 0.0f && bw1 >= 0.0f && bw2 >= 0.0f) ||
+                  (bw0 <= 0.0f && bw1 <= 0.0f && bw2 <= 0.0f)) ? 1 : 0;
+    if (!inside) {
+        return 1;
+    }
+
+    float depth = bw0 * z0 + bw1 * z1 + bw2 * z2;
+    if (!is_finite_f(depth) || depth <= 0.1f) {
+        return -2;
+    }
+
+    float u = bw0 * uv0.u + bw1 * uv1.u + bw2 * uv2.u;
+    float v = bw0 * uv0.v + bw1 * uv1.v + bw2 * uv2.v;
+
+    Vec3 tex_c = {1.0f, 1.0f, 1.0f};
+    float relief_val = 0.5f;
+    if (sample_texture_strict(w->tex, u, v, &tex_c, &relief_val) != 0) {
+        return -3;
+    }
+
+    Vec3 n = vec3_norm((Vec3){
+        bw0 * n0.x + bw1 * n1.x + bw2 * n2.x,
+        bw0 * n0.y + bw1 * n1.y + bw2 * n2.y,
+        bw0 * n0.z + bw1 * n1.z + bw2 * n2.z
+    });
+
+    /* Subtle thread-relief normal perturbation for tactile cloth/rib sheen. */
+    if (w->weave_relief > 0.0f) {
+        float bump = (relief_val - 0.5f) * 2.0f * w->weave_relief;
+        n = vec3_norm((Vec3){
+            n.x + bump * 0.35f,
+            n.y + bump * 0.35f,
+            n.z + bump * 0.15f
+        });
+    }
+
+    float cav = clamp01_f(bw0 * c0 + bw1 * c1 + bw2 * c2);
+    float ao = 1.0f - w->ao_strength * (1.0f - cav) * 0.55f;
+    if (ao < 0.25f) ao = 0.25f;
+
+    float ndotl = fabsf(vec3_dot(n, w->L));
+    float spec = 0.0f;
+    if (w->spec_strength > 0.0f) {
+        float ndoth = vec3_dot(n, w->H);
+        if (ndoth > 0.0f) {
+            spec = fast_pow28_f(ndoth) * w->spec_strength * (0.65f + 0.35f * relief_val);
+        }
+    }
+
+    float rim = 0.0f;
+    if (w->ao_strength > 0.0f) {
+        float ndotv = clamp01_f(fabsf(vec3_dot(n, w->V)));
+        float edge_rim = powf(1.0f - ndotv, 3.0f);
+        rim = edge_rim * 0.14f * w->ao_strength;
+    }
+
+    float lit = (0.20f + 0.80f * ndotl) * ao + rim;
+    float r_out = (tex_c.x * lit * w->light_tint.x + spec * w->light_tint.x) * 255.0f;
+    float g_out = (tex_c.y * lit * w->light_tint.y + spec * w->light_tint.y) * 255.0f;
+    float b_out = (tex_c.z * lit * w->light_tint.z + spec * w->light_tint.z) * 255.0f;
+
+    if (!is_finite_f(r_out) || !is_finite_f(g_out) || !is_finite_f(b_out)) {
+        return -4;
+    }
+
+    *out_depth = depth;
+    out_rgb->x = r_out;
+    out_rgb->y = g_out;
+    out_rgb->z = b_out;
+    return 0;
+}
+
 static int rasterize_band(const BandWorkerArgs *w) {
     const LatheMesh *mesh = w->mesh;
-    const FabricTexture *tex = w->tex;
     Framebuffer *fb = w->fb;
-
-    float light_r = w->light_tint.x;
-    float light_g = w->light_tint.y;
-    float light_b = w->light_tint.z;
 
     for (uint32_t t = 0; t < mesh->tri_count; ++t) {
         uint32_t i0 = mesh->tris[t].i0;
@@ -654,72 +789,68 @@ static int rasterize_band(const BandWorkerArgs *w) {
         Vec3 n1 = w->cam_nrm[i1];
         Vec3 n2 = w->cam_nrm[i2];
 
+        float cv0 = mesh->cavity[i0];
+        float cv1 = mesh->cavity[i1];
+        float cv2 = mesh->cavity[i2];
+
         Vec2 uv0 = mesh->uvs[i0];
         Vec2 uv1 = mesh->uvs[i1];
         Vec2 uv2 = mesh->uvs[i2];
 
         for (int32_t py = y0; py <= y1; ++py) {
-            float cy = (float)py + 0.5f;
             for (int32_t px = x0; px <= x1; ++px) {
-                float cx = (float)px + 0.5f;
-
-                float bw0 = edge_fn(sx1, sy1, sx2, sy2, cx, cy) * inv_area;
-                float bw1 = edge_fn(sx2, sy2, sx0, sy0, cx, cy) * inv_area;
-                float bw2 = 1.0f - bw0 - bw1;
-
-                int inside = ((bw0 >= 0.0f && bw1 >= 0.0f && bw2 >= 0.0f) ||
-                              (bw0 <= 0.0f && bw1 <= 0.0f && bw2 <= 0.0f)) ? 1 : 0;
-                if (!inside) {
-                    continue;
-                }
-
-                float depth = bw0 * z0 + bw1 * z1 + bw2 * z2;
-                if (!is_finite_f(depth) || depth <= 0.1f) {
-                    return -2;
-                }
-
                 size_t p_idx = (size_t)py * (size_t)fb->width + (size_t)px;
-                if (depth >= fb->zbuf[p_idx]) {
-                    continue;
-                }
 
-                float u = bw0 * uv0.u + bw1 * uv1.u + bw2 * uv2.u;
-                float v = bw0 * uv0.v + bw1 * uv1.v + bw2 * uv2.v;
+                if (w->aa_mode == 0) {
+                    float depth = 0.0f;
+                    Vec3 rgb = {0.0f, 0.0f, 0.0f};
+                    int s_rc = shade_sample(
+                        w, (float)px + 0.5f, (float)py + 0.5f,
+                        sx0, sy0, z0, sx1, sy1, z1, sx2, sy2, z2,
+                        inv_area, n0, n1, n2, cv0, cv1, cv2, uv0, uv1, uv2,
+                        &depth, &rgb);
+                    if (s_rc < 0) return s_rc;
+                    if (s_rc > 0 || depth >= fb->zbuf[p_idx]) continue;
 
-                Vec3 tex_c = {1.0f, 1.0f, 1.0f};
-                if (sample_texture_strict(tex, u, v, &tex_c) != 0) {
-                    return -3;
-                }
+                    fb->zbuf[p_idx] = depth;
+                    size_t c_idx = p_idx * 3u;
+                    fb->color[c_idx + 0u] = to_u8_f(rgb.x);
+                    fb->color[c_idx + 1u] = to_u8_f(rgb.y);
+                    fb->color[c_idx + 2u] = to_u8_f(rgb.z);
+                } else {
+                    static const float ox[4] = {0.25f, 0.75f, 0.25f, 0.75f};
+                    static const float oy[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+                    float acc_r = 0.0f, acc_g = 0.0f, acc_b = 0.0f;
+                    float best_z = 1e30f;
+                    int hits = 0;
 
-                Vec3 n = vec3_norm((Vec3){
-                    bw0 * n0.x + bw1 * n1.x + bw2 * n2.x,
-                    bw0 * n0.y + bw1 * n1.y + bw2 * n2.y,
-                    bw0 * n0.z + bw1 * n1.z + bw2 * n2.z
-                });
+                    for (int k = 0; k < 4; ++k) {
+                        float d_k = 0.0f;
+                        Vec3 rgb_k = {0.0f, 0.0f, 0.0f};
+                        int s_rc = shade_sample(
+                            w, (float)px + ox[k], (float)py + oy[k],
+                            sx0, sy0, z0, sx1, sy1, z1, sx2, sy2, z2,
+                            inv_area, n0, n1, n2, cv0, cv1, cv2, uv0, uv1, uv2,
+                            &d_k, &rgb_k);
+                        if (s_rc < 0) return s_rc;
+                        if (s_rc == 0 && d_k < fb->zbuf[p_idx]) {
+                            acc_r += rgb_k.x;
+                            acc_g += rgb_k.y;
+                            acc_b += rgb_k.z;
+                            if (d_k < best_z) best_z = d_k;
+                            hits++;
+                        }
+                    }
 
-                float ndotl = fabsf(vec3_dot(n, w->L));
-                float spec = 0.0f;
-                if (w->spec_strength > 0.0f) {
-                    float ndoth = vec3_dot(n, w->H);
-                    if (ndoth > 0.0f) {
-                        spec = fast_pow28_f(ndoth) * w->spec_strength;
+                    if (hits > 0) {
+                        float inv_h = 1.0f / (float)hits;
+                        fb->zbuf[p_idx] = best_z;
+                        size_t c_idx = p_idx * 3u;
+                        fb->color[c_idx + 0u] = to_u8_f(acc_r * inv_h);
+                        fb->color[c_idx + 1u] = to_u8_f(acc_g * inv_h);
+                        fb->color[c_idx + 2u] = to_u8_f(acc_b * inv_h);
                     }
                 }
-
-                float lit = 0.24f + 0.76f * ndotl;
-                float r_out = (tex_c.x * lit * light_r + spec * light_r) * 255.0f;
-                float g_out = (tex_c.y * lit * light_g + spec * light_g) * 255.0f;
-                float b_out = (tex_c.z * lit * light_b + spec * light_b) * 255.0f;
-
-                if (!is_finite_f(r_out) || !is_finite_f(g_out) || !is_finite_f(b_out)) {
-                    return -4;
-                }
-
-                fb->zbuf[p_idx] = depth;
-                size_t c_idx = p_idx * 3u;
-                fb->color[c_idx + 0u] = (uint8_t)(r_out > 255.0f ? 255.0f : (r_out < 0.0f ? 0.0f : r_out));
-                fb->color[c_idx + 1u] = (uint8_t)(g_out > 255.0f ? 255.0f : (g_out < 0.0f ? 0.0f : g_out));
-                fb->color[c_idx + 2u] = (uint8_t)(b_out > 255.0f ? 255.0f : (b_out < 0.0f ? 0.0f : b_out));
             }
         }
     }
@@ -851,6 +982,9 @@ static int render_lathe_zbuffer_pooled(
     Vec3 light_dir,
     Vec3 light_tint,
     float spec_strength,
+    float ao_strength,
+    float weave_relief,
+    int aa_mode,
     float cam_dist,
     float cam_y,
     float cam_pitch_rad,
@@ -860,6 +994,8 @@ static int render_lathe_zbuffer_pooled(
         !scratch_cam_pos || !scratch_cam_nrm || cam_dist <= 0.5f ||
         !is_finite_f(cam_y) || !is_finite_f(cam_pitch_rad) || !is_finite_f(yaw_rad) ||
         !is_finite_f(spec_strength) || spec_strength < 0.0f || spec_strength > 2.0f ||
+        !is_finite_f(ao_strength) || ao_strength < 0.0f || ao_strength > 1.5f ||
+        !is_finite_f(weave_relief) || weave_relief < 0.0f || weave_relief > 1.5f ||
         !is_finite_f(light_tint.x) || !is_finite_f(light_tint.y) || !is_finite_f(light_tint.z)) {
         return -1;
     }
@@ -904,8 +1040,12 @@ static int render_lathe_zbuffer_pooled(
         pool->args[tid].cam_nrm = scratch_cam_nrm;
         pool->args[tid].L = L;
         pool->args[tid].H = H;
+        pool->args[tid].V = V;
         pool->args[tid].light_tint = light_tint;
         pool->args[tid].spec_strength = spec_strength;
+        pool->args[tid].ao_strength = ao_strength;
+        pool->args[tid].weave_relief = weave_relief;
+        pool->args[tid].aa_mode = aa_mode;
         pool->args[tid].cam_dist = cam_dist;
         pool->args[tid].half_w = half_w;
         pool->args[tid].half_h = half_h;
@@ -979,6 +1119,9 @@ int main(int argc, char **argv) {
     float cam_dist = 4.8f;
     float weave_freq = 18.0f;
     float spec_strength = 0.18f;
+    float ao_strength = 0.35f;
+    float weave_relief = 0.35f;
+    int aa_mode = 0;
     Vec3 light_dir = {0.55f, 0.75f, 0.75f};
     uint8_t l_r = 212u;
     uint8_t l_g = 196u;
@@ -1012,6 +1155,12 @@ int main(int argc, char **argv) {
             weave_freq = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--spec-strength") == 0 && i + 1 < argc) {
             spec_strength = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--ao-strength") == 0 && i + 1 < argc) {
+            ao_strength = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--weave-relief") == 0 && i + 1 < argc) {
+            weave_relief = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--aa-mode") == 0 && i + 1 < argc) {
+            aa_mode = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--light-dir") == 0 && i + 1 < argc) {
             if (parse_vec3_triplet(argv[++i], &light_dir) != 0) {
                 fprintf(stderr, "Invalid --light-dir (expected x,y,z with non-zero length)\n");
@@ -1043,10 +1192,13 @@ int main(int argc, char **argv) {
     }
 
     if (frames == 0 || frames > 360 || thread_count == 0 || thread_count > MAX_RENDER_THREADS ||
+        (aa_mode != 0 && aa_mode != 1) ||
         !is_finite_f(yaw_deg) || !is_finite_f(cam_y) || !is_finite_f(cam_pitch_deg) ||
         !is_finite_f(cam_dist) || cam_dist <= 0.5f ||
-        !is_finite_f(spec_strength) || spec_strength < 0.0f || spec_strength > 2.0f) {
-        fprintf(stderr, "Invalid camera/frame/threads/yaw/spec arguments\n");
+        !is_finite_f(spec_strength) || spec_strength < 0.0f || spec_strength > 2.0f ||
+        !is_finite_f(ao_strength) || ao_strength < 0.0f || ao_strength > 1.5f ||
+        !is_finite_f(weave_relief) || weave_relief < 0.0f || weave_relief > 1.5f) {
+        fprintf(stderr, "Invalid camera/frame/threads/aa/ao/relief arguments\n");
         return 1;
     }
 
@@ -1122,7 +1274,8 @@ int main(int argc, char **argv) {
         fb_clear(&fb, 26u, 22u, 20u);
         int r_rc = render_lathe_zbuffer_pooled(
             &pool, &mesh, &tex, &fb, cam_pos_cache, cam_nrm_cache,
-            light_dir, light_tint, spec_strength, cam_dist, cam_y, pitch_rad, cur_rad);
+            light_dir, light_tint, spec_strength, ao_strength, weave_relief, aa_mode,
+            cam_dist, cam_y, pitch_rad, cur_rad);
         if (r_rc != 0) {
             fprintf(stderr, "Frame %u render failed with code %d\n", f, r_rc);
             render_pool_destroy(&pool);
@@ -1163,10 +1316,11 @@ int main(int argc, char **argv) {
     }
 
     double elapsed = now_sec() - t0;
-    printf("POOL_OK | threads=%u style=%d profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
+    printf("POLISH_OK | threads=%u aa=%d ao=%.2f relief=%.2f frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
            pool.active_threads,
-           (int)weave_style,
-           (int)profile_kind,
+           aa_mode,
+           ao_strength,
+           weave_relief,
            frames,
            mesh.vertex_count,
            mesh.tri_count,
