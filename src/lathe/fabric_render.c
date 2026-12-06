@@ -58,6 +58,10 @@ typedef struct {
     double total_arc_length;
 } LatheMesh;
 
+static int is_finite_f(float x) {
+    return isfinite(x) ? 1 : 0;
+}
+
 static int arena_init(Arena *a, size_t cap, size_t base_align) {
     if (!a || cap == 0 || base_align == 0 || (base_align & (base_align - 1u)) != 0) {
         return -1;
@@ -107,10 +111,6 @@ static void *arena_alloc_aligned(Arena *a, size_t size, size_t align) {
     return (void *)aligned;
 }
 
-static int is_finite_f(float x) {
-    return isfinite(x) ? 1 : 0;
-}
-
 static Vec3 vec3_norm(Vec3 v) {
     float len2 = v.x * v.x + v.y * v.y + v.z * v.z;
     if (!is_finite_f(len2) || len2 <= 1e-12f) {
@@ -124,6 +124,15 @@ static Vec3 vec3_norm(Vec3 v) {
 
 static float vec3_dot(Vec3 a, Vec3 b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+static Vec3 vec3_rot_y(Vec3 v, float cos_yaw, float sin_yaw) {
+    Vec3 out = {
+        cos_yaw * v.x + sin_yaw * v.z,
+        v.y,
+        -sin_yaw * v.x + cos_yaw * v.z
+    };
+    return out;
 }
 
 static Vec3 lathe_analytical_normal(float dr_ds, float dy_ds, float theta) {
@@ -285,7 +294,6 @@ static int generate_weave_texture(
         return -2;
     }
 
-    /* پارچه بافت جناغی/تاروپودی با برجستگی رشته و عمق شیار */
     for (uint32_t y = 0; y < height; ++y) {
         float v = ((float)y + 0.5f) / (float)height;
         for (uint32_t x = 0; x < width; ++x) {
@@ -307,7 +315,6 @@ static int generate_weave_texture(
             if (shade < 0.0f) shade = 0.0f;
             if (shade > 1.0f) shade = 1.0f;
 
-            /* تن گرمِ پارچه با کنتراست شفاف برای تشخیص کشیدگی یا خطا */
             float r_f = (0.86f * shade + 0.08f * warp_strand) * 255.0f;
             float g_f = (0.74f * shade + 0.06f * weft_strand) * 255.0f;
             float b_f = (0.58f * shade + 0.05f * micro_grain) * 255.0f;
@@ -333,7 +340,6 @@ static int sample_texture_strict(const FabricTexture *tex, float u, float v, Vec
         return -2;
     }
 
-    /* تکرار بدون درز در محدوده [0, 1) */
     float u_wrap = u - floorf(u);
     float v_wrap = v - floorf(v);
     if (u_wrap < 0.0f) u_wrap += 1.0f;
@@ -383,16 +389,20 @@ static float edge_fn(float ax, float ay, float bx, float by, float cx, float cy)
     return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
 }
 
-static int render_lathe_zbuffer(
+static int render_lathe_zbuffer_yaw(
     const LatheMesh *mesh,
     const FabricTexture *tex,
     Framebuffer *fb,
     Vec3 light_dir,
-    float cam_dist
+    float cam_dist,
+    float yaw_rad
 ) {
-    if (!mesh || !tex || !fb || cam_dist <= 0.5f) {
+    if (!mesh || !tex || !fb || cam_dist <= 0.5f || !is_finite_f(yaw_rad)) {
         return -1;
     }
+
+    float cos_yaw = cosf(yaw_rad);
+    float sin_yaw = sinf(yaw_rad);
 
     Vec3 L = vec3_norm(light_dir);
     Vec3 V = vec3_norm((Vec3){0.0f, 0.25f, 1.0f});
@@ -406,9 +416,9 @@ static int render_lathe_zbuffer(
         uint32_t i1 = mesh->tris[t].i1;
         uint32_t i2 = mesh->tris[t].i2;
 
-        Vec3 p0 = mesh->positions[i0];
-        Vec3 p1 = mesh->positions[i1];
-        Vec3 p2 = mesh->positions[i2];
+        Vec3 p0 = vec3_rot_y(mesh->positions[i0], cos_yaw, sin_yaw);
+        Vec3 p1 = vec3_rot_y(mesh->positions[i1], cos_yaw, sin_yaw);
+        Vec3 p2 = vec3_rot_y(mesh->positions[i2], cos_yaw, sin_yaw);
 
         float z0 = p0.z + cam_dist;
         float z1 = p1.z + cam_dist;
@@ -448,6 +458,10 @@ static int render_lathe_zbuffer(
 
         float inv_area = 1.0f / area;
 
+        Vec3 n0 = vec3_rot_y(mesh->normals[i0], cos_yaw, sin_yaw);
+        Vec3 n1 = vec3_rot_y(mesh->normals[i1], cos_yaw, sin_yaw);
+        Vec3 n2 = vec3_rot_y(mesh->normals[i2], cos_yaw, sin_yaw);
+
         for (int32_t py = y0; py <= y1; ++py) {
             float cy = (float)py + 0.5f;
             for (int32_t px = x0; px <= x1; ++px) {
@@ -482,9 +496,9 @@ static int render_lathe_zbuffer(
                 }
 
                 Vec3 n = vec3_norm((Vec3){
-                    w0 * mesh->normals[i0].x + w1 * mesh->normals[i1].x + w2 * mesh->normals[i2].x,
-                    w0 * mesh->normals[i0].y + w1 * mesh->normals[i1].y + w2 * mesh->normals[i2].y,
-                    w0 * mesh->normals[i0].z + w1 * mesh->normals[i1].z + w2 * mesh->normals[i2].z
+                    w0 * n0.x + w1 * n1.x + w2 * n2.x,
+                    w0 * n0.y + w1 * n1.y + w2 * n2.y,
+                    w0 * n0.z + w1 * n1.z + w2 * n2.z
                 });
 
                 float ndotl = fabsf(vec3_dot(n, L));
@@ -542,8 +556,10 @@ int main(int argc, char **argv) {
     uint32_t radial_segments = 128;
     uint32_t width = 640;
     uint32_t height = 640;
+    uint32_t frames = 1;
+    float yaw_deg = 0.0f;
     float weave_freq = 18.0f;
-    const char *ppm_out = NULL;
+    const char *ppm_prefix = NULL;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) {
@@ -554,18 +570,27 @@ int main(int argc, char **argv) {
             width = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
             height = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            frames = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--yaw") == 0 && i + 1 < argc) {
+            yaw_deg = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--weave") == 0 && i + 1 < argc) {
             weave_freq = strtof(argv[++i], NULL);
-        } else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
-            ppm_out = argv[++i];
+        } else if (strcmp(argv[i], "--ppm-prefix") == 0 && i + 1 < argc) {
+            ppm_prefix = argv[++i];
         }
+    }
+
+    if (frames == 0 || frames > 360 || !is_finite_f(yaw_deg)) {
+        fprintf(stderr, "Invalid frame/yaw arguments\n");
+        return 1;
     }
 
     const size_t arena_bytes = 256u * 1024u * 1024u;
     Arena arena;
     if (arena_init(&arena, arena_bytes, 64u) != 0) {
         fprintf(stderr, "Arena init failed\n");
-        return 1;
+        return 2;
     }
 
     LatheProfilePoint *profile = (LatheProfilePoint *)arena_alloc_aligned(
@@ -573,7 +598,7 @@ int main(int argc, char **argv) {
     if (!profile) {
         fprintf(stderr, "Profile alloc failed\n");
         arena_free(&arena);
-        return 2;
+        return 3;
     }
 
     for (size_t i = 0; i < profile_steps; ++i) {
@@ -589,73 +614,77 @@ int main(int argc, char **argv) {
     if (generate_weave_texture(&arena, 512u, 512u, weave_freq, &tex) != 0) {
         fprintf(stderr, "Weave texture generation failed\n");
         arena_free(&arena);
-        return 3;
+        return 4;
     }
 
     Framebuffer fb;
     if (fb_init(&arena, width, height, &fb) != 0) {
         fprintf(stderr, "Framebuffer alloc failed\n");
         arena_free(&arena);
-        return 4;
-    }
-
-    double t0 = now_sec();
-    LatheMesh mesh;
-    memset(&mesh, 0, sizeof(mesh));
-    size_t checkpoint = arena.offset;
-
-    if (build_lathe_mesh(&arena, profile, profile_steps, radial_segments, 6.0f, 6.0f, &mesh) != 0) {
-        fprintf(stderr, "Lathe build failed\n");
-        arena_free(&arena);
         return 5;
     }
 
-    fb_clear(&fb, 24u, 28u, 36u);
-    int r_rc = render_lathe_zbuffer(&mesh, &tex, &fb, (Vec3){0.6f, 0.7f, 0.8f}, 4.8f);
-    if (r_rc != 0) {
-        fprintf(stderr, "Render failed with code %d\n", r_rc);
+    LatheMesh mesh;
+    memset(&mesh, 0, sizeof(mesh));
+    if (build_lathe_mesh(&arena, profile, profile_steps, radial_segments, 6.0f, 6.0f, &mesh) != 0) {
+        fprintf(stderr, "Lathe build failed\n");
         arena_free(&arena);
         return 6;
     }
 
-    double elapsed = now_sec() - t0;
-
-    /* ممیزی سخت‌گیرانه عمق و پیکسل‌های رندر شده */
-    uint32_t shaded_pixels = 0;
+    double t0 = now_sec();
     size_t px_total = (size_t)fb.width * (size_t)fb.height;
-    for (size_t i = 0; i < px_total; ++i) {
-        if (!is_finite_f(fb.zbuf[i])) {
-            fprintf(stderr, "Non-finite zbuf at %zu\n", i);
+    uint64_t total_shaded = 0;
+
+    for (uint32_t f = 0; f < frames; ++f) {
+        float cur_deg = yaw_deg + ((frames > 1) ? ((360.0f * (float)f) / (float)frames) : 0.0f);
+        float cur_rad = cur_deg * (float)(M_PI / 180.0);
+
+        fb_clear(&fb, 24u, 28u, 36u);
+        int r_rc = render_lathe_zbuffer_yaw(&mesh, &tex, &fb, (Vec3){0.6f, 0.7f, 0.8f}, 4.8f, cur_rad);
+        if (r_rc != 0) {
+            fprintf(stderr, "Frame %u render failed with code %d\n", f, r_rc);
             arena_free(&arena);
             return 7;
         }
-        if (fb.zbuf[i] < 1e29f) {
-            shaded_pixels++;
+
+        uint32_t frame_shaded = 0;
+        for (size_t i = 0; i < px_total; ++i) {
+            if (!is_finite_f(fb.zbuf[i])) {
+                fprintf(stderr, "Non-finite zbuf at frame %u pixel %zu\n", f, i);
+                arena_free(&arena);
+                return 8;
+            }
+            if (fb.zbuf[i] < 1e29f) {
+                frame_shaded++;
+            }
         }
-    }
-
-    if (shaded_pixels == 0) {
-        fprintf(stderr, "Zero shaded pixels rendered\n");
-        arena_free(&arena);
-        return 8;
-    }
-
-    printf("FABRIC_RENDER_OK | verts=%u tris=%u shaded_px=%u/%zu time=%.4fs arena_used_MB=%.2f\n",
-           mesh.vertex_count,
-           mesh.tri_count,
-           shaded_pixels,
-           px_total,
-           elapsed,
-           (double)(checkpoint + (arena.offset - checkpoint)) / (1024.0 * 1024.0));
-
-    if (ppm_out) {
-        if (write_ppm_p6(&fb, ppm_out) != 0) {
-            fprintf(stderr, "PPM write failed: %s\n", ppm_out);
+        if (frame_shaded == 0) {
+            fprintf(stderr, "Zero shaded pixels on frame %u\n", f);
             arena_free(&arena);
             return 9;
         }
-        printf("EXPORTED_PPM=%s\n", ppm_out);
+        total_shaded += frame_shaded;
+
+        if (ppm_prefix) {
+            char out_path[512];
+            int n = snprintf(out_path, sizeof(out_path), "%s_%03u.ppm", ppm_prefix, f);
+            if (n <= 0 || (size_t)n >= sizeof(out_path) || write_ppm_p6(&fb, out_path) != 0) {
+                fprintf(stderr, "Failed writing frame PPM %u\n", f);
+                arena_free(&arena);
+                return 10;
+            }
+        }
     }
+
+    double elapsed = now_sec() - t0;
+    printf("TURNTABLE_OK | frames=%u verts=%u tris=%u total_shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
+           frames,
+           mesh.vertex_count,
+           mesh.tri_count,
+           (unsigned long long)total_shaded,
+           elapsed,
+           (double)arena.offset / (1024.0 * 1024.0));
 
     arena_free(&arena);
     return 0;
