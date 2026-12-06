@@ -156,6 +156,17 @@ static Vec3 vec3_rot_x(Vec3 v, float cos_p, float sin_p) {
     return out;
 }
 
+static float fast_pow28_f(float x) {
+    if (x <= 0.0f) {
+        return 0.0f;
+    }
+    float x2 = x * x;
+    float x4 = x2 * x2;
+    float x8 = x4 * x4;
+    float x16 = x8 * x8;
+    return x16 * x8 * x4;
+}
+
 static Vec3 lathe_analytical_normal(float dr_ds, float dy_ds, float theta) {
     float c = cosf(theta);
     float s = sinf(theta);
@@ -502,10 +513,11 @@ static int sample_texture_strict(const FabricTexture *tex, float u, float v, Vec
     if (x >= tex->width) x = tex->width - 1u;
     if (y >= tex->height) y = tex->height - 1u;
 
+    const float inv_255 = 1.0f / 255.0f;
     size_t idx = ((size_t)y * (size_t)tex->width + (size_t)x) * 3u;
-    out_rgb->x = (float)tex->rgb[idx + 0u] / 255.0f;
-    out_rgb->y = (float)tex->rgb[idx + 1u] / 255.0f;
-    out_rgb->z = (float)tex->rgb[idx + 2u] / 255.0f;
+    out_rgb->x = (float)tex->rgb[idx + 0u] * inv_255;
+    out_rgb->y = (float)tex->rgb[idx + 1u] * inv_255;
+    out_rgb->z = (float)tex->rgb[idx + 2u] * inv_255;
     return 0;
 }
 
@@ -543,6 +555,8 @@ static int render_lathe_zbuffer_camera(
     const LatheMesh *mesh,
     const FabricTexture *tex,
     Framebuffer *fb,
+    Vec3 *scratch_cam_pos,
+    Vec3 *scratch_cam_nrm,
     Vec3 light_dir,
     Vec3 light_tint,
     float spec_strength,
@@ -551,7 +565,7 @@ static int render_lathe_zbuffer_camera(
     float cam_pitch_rad,
     float yaw_rad
 ) {
-    if (!mesh || !tex || !fb || cam_dist <= 0.5f ||
+    if (!mesh || !tex || !fb || !scratch_cam_pos || !scratch_cam_nrm || cam_dist <= 0.5f ||
         !is_finite_f(cam_y) || !is_finite_f(cam_pitch_rad) || !is_finite_f(yaw_rad) ||
         !is_finite_f(spec_strength) || spec_strength < 0.0f || spec_strength > 2.0f ||
         !is_finite_f(light_tint.x) || !is_finite_f(light_tint.y) || !is_finite_f(light_tint.z)) {
@@ -565,6 +579,14 @@ static int render_lathe_zbuffer_camera(
 
     Vec3 L = vec3_norm(light_dir);
     Vec3 V = vec3_norm((Vec3){0.0f, sin_p * 0.6f + 0.25f, cos_p});
+    Vec3 H = vec3_norm((Vec3){L.x + V.x, L.y + V.y, L.z + V.z});
+
+    for (uint32_t v_idx = 0; v_idx < mesh->vertex_count; ++v_idx) {
+        Vec3 wp = vec3_rot_y(mesh->positions[v_idx], cos_yaw, sin_yaw);
+        wp.y -= cam_y;
+        scratch_cam_pos[v_idx] = vec3_rot_x(wp, cos_p, sin_p);
+        scratch_cam_nrm[v_idx] = vec3_rot_x(vec3_rot_y(mesh->normals[v_idx], cos_yaw, sin_yaw), cos_p, sin_p);
+    }
 
     float light_r = light_tint.x;
     float light_g = light_tint.y;
@@ -572,6 +594,8 @@ static int render_lathe_zbuffer_camera(
 
     float w = (float)fb->width;
     float h = (float)fb->height;
+    float half_w = w * 0.5f;
+    float half_h = h * 0.5f;
     float fov_scale = 0.65f * (w < h ? w : h);
 
     for (uint32_t t = 0; t < mesh->tri_count; ++t) {
@@ -579,17 +603,9 @@ static int render_lathe_zbuffer_camera(
         uint32_t i1 = mesh->tris[t].i1;
         uint32_t i2 = mesh->tris[t].i2;
 
-        Vec3 w0_p = vec3_rot_y(mesh->positions[i0], cos_yaw, sin_yaw);
-        Vec3 w1_p = vec3_rot_y(mesh->positions[i1], cos_yaw, sin_yaw);
-        Vec3 w2_p = vec3_rot_y(mesh->positions[i2], cos_yaw, sin_yaw);
-
-        w0_p.y -= cam_y;
-        w1_p.y -= cam_y;
-        w2_p.y -= cam_y;
-
-        Vec3 c0_p = vec3_rot_x(w0_p, cos_p, sin_p);
-        Vec3 c1_p = vec3_rot_x(w1_p, cos_p, sin_p);
-        Vec3 c2_p = vec3_rot_x(w2_p, cos_p, sin_p);
+        Vec3 c0_p = scratch_cam_pos[i0];
+        Vec3 c1_p = scratch_cam_pos[i1];
+        Vec3 c2_p = scratch_cam_pos[i2];
 
         float z0 = c0_p.z + cam_dist;
         float z1 = c1_p.z + cam_dist;
@@ -598,29 +614,24 @@ static int render_lathe_zbuffer_camera(
             continue;
         }
 
-        float sx0 = w * 0.5f + (c0_p.x * fov_scale) / z0;
-        float sy0 = h * 0.5f - (c0_p.y * fov_scale) / z0;
+        float sx0 = half_w + (c0_p.x * fov_scale) / z0;
+        float sy0 = half_h - (c0_p.y * fov_scale) / z0;
 
-        float sx1 = w * 0.5f + (c1_p.x * fov_scale) / z1;
-        float sy1 = h * 0.5f - (c1_p.y * fov_scale) / z1;
+        float sx1 = half_w + (c1_p.x * fov_scale) / z1;
+        float sy1 = half_h - (c1_p.y * fov_scale) / z1;
 
-        float sx2 = w * 0.5f + (c2_p.x * fov_scale) / z2;
-        float sy2 = h * 0.5f - (c2_p.y * fov_scale) / z2;
+        float sx2 = half_w + (c2_p.x * fov_scale) / z2;
+        float sy2 = half_h - (c2_p.y * fov_scale) / z2;
 
         float area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2);
         if (!is_finite_f(area) || fabsf(area) <= 1e-6f) {
             continue;
         }
 
-        float min_x_f = floorf(fminf(sx0, fminf(sx1, sx2)));
-        float max_x_f = ceilf(fmaxf(sx0, fmaxf(sx1, sx2)));
-        float min_y_f = floorf(fminf(sy0, fminf(sy1, sy2)));
-        float max_y_f = ceilf(fmaxf(sy0, fmaxf(sy1, sy2)));
-
-        int32_t x0 = (int32_t)min_x_f;
-        int32_t x1 = (int32_t)max_x_f;
-        int32_t y0 = (int32_t)min_y_f;
-        int32_t y1 = (int32_t)max_y_f;
+        int32_t x0 = (int32_t)floorf(fminf(sx0, fminf(sx1, sx2)));
+        int32_t x1 = (int32_t)ceilf(fmaxf(sx0, fmaxf(sx1, sx2)));
+        int32_t y0 = (int32_t)floorf(fminf(sy0, fminf(sy1, sy2)));
+        int32_t y1 = (int32_t)ceilf(fmaxf(sy0, fmaxf(sy1, sy2)));
 
         if (x0 < 0) x0 = 0;
         if (y0 < 0) y0 = 0;
@@ -629,9 +640,13 @@ static int render_lathe_zbuffer_camera(
 
         float inv_area = 1.0f / area;
 
-        Vec3 n0 = vec3_rot_x(vec3_rot_y(mesh->normals[i0], cos_yaw, sin_yaw), cos_p, sin_p);
-        Vec3 n1 = vec3_rot_x(vec3_rot_y(mesh->normals[i1], cos_yaw, sin_yaw), cos_p, sin_p);
-        Vec3 n2 = vec3_rot_x(vec3_rot_y(mesh->normals[i2], cos_yaw, sin_yaw), cos_p, sin_p);
+        Vec3 n0 = scratch_cam_nrm[i0];
+        Vec3 n1 = scratch_cam_nrm[i1];
+        Vec3 n2 = scratch_cam_nrm[i2];
+
+        Vec2 uv0 = mesh->uvs[i0];
+        Vec2 uv1 = mesh->uvs[i1];
+        Vec2 uv2 = mesh->uvs[i2];
 
         for (int32_t py = y0; py <= y1; ++py) {
             float cy = (float)py + 0.5f;
@@ -658,8 +673,8 @@ static int render_lathe_zbuffer_camera(
                     continue;
                 }
 
-                float u = bw0 * mesh->uvs[i0].u + bw1 * mesh->uvs[i1].u + bw2 * mesh->uvs[i2].u;
-                float v = bw0 * mesh->uvs[i0].v + bw1 * mesh->uvs[i1].v + bw2 * mesh->uvs[i2].v;
+                float u = bw0 * uv0.u + bw1 * uv1.u + bw2 * uv2.u;
+                float v = bw0 * uv0.v + bw1 * uv1.v + bw2 * uv2.v;
 
                 Vec3 tex_c = {1.0f, 1.0f, 1.0f};
                 if (sample_texture_strict(tex, u, v, &tex_c) != 0) {
@@ -673,9 +688,13 @@ static int render_lathe_zbuffer_camera(
                 });
 
                 float ndotl = fabsf(vec3_dot(n, L));
-                Vec3 H = vec3_norm((Vec3){L.x + V.x, L.y + V.y, L.z + V.z});
-                float ndoth = fmaxf(0.0f, vec3_dot(n, H));
-                float spec = powf(ndoth, 28.0f) * spec_strength;
+                float spec = 0.0f;
+                if (spec_strength > 0.0f) {
+                    float ndoth = vec3_dot(n, H);
+                    if (ndoth > 0.0f) {
+                        spec = fast_pow28_f(ndoth) * spec_strength;
+                    }
+                }
 
                 float lit = 0.24f + 0.76f * ndotl;
                 float r_out = (tex_c.x * lit * light_r + spec * light_r) * 255.0f;
@@ -842,6 +861,14 @@ int main(int argc, char **argv) {
         return 6;
     }
 
+    Vec3 *cam_pos_cache = (Vec3 *)arena_alloc_aligned(&arena, (size_t)mesh.vertex_count * sizeof(Vec3), 64);
+    Vec3 *cam_nrm_cache = (Vec3 *)arena_alloc_aligned(&arena, (size_t)mesh.vertex_count * sizeof(Vec3), 64);
+    if (!cam_pos_cache || !cam_nrm_cache) {
+        fprintf(stderr, "Vertex cache alloc failed\n");
+        arena_free(&arena);
+        return 6;
+    }
+
     Vec3 light_tint = {
         (float)l_r / 255.0f * 1.25f,
         (float)l_g / 255.0f * 1.25f,
@@ -859,7 +886,8 @@ int main(int argc, char **argv) {
 
         fb_clear(&fb, 26u, 22u, 20u);
         int r_rc = render_lathe_zbuffer_camera(
-            &mesh, &tex, &fb, light_dir, light_tint, spec_strength, cam_dist, cam_y, pitch_rad, cur_rad);
+            &mesh, &tex, &fb, cam_pos_cache, cam_nrm_cache,
+            light_dir, light_tint, spec_strength, cam_dist, cam_y, pitch_rad, cur_rad);
         if (r_rc != 0) {
             fprintf(stderr, "Frame %u render failed with code %d\n", f, r_rc);
             arena_free(&arena);
@@ -896,7 +924,7 @@ int main(int argc, char **argv) {
     }
 
     double elapsed = now_sec() - t0;
-    printf("REALISM_OK | style=%d profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
+    printf("FAST_PIXEL_OK | style=%d profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
            (int)weave_style,
            (int)profile_kind,
            frames,
