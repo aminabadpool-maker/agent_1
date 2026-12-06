@@ -11,6 +11,12 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+typedef enum {
+    PROFILE_WAVE = 0,
+    PROFILE_VASE = 1,
+    PROFILE_SPOOL = 2
+} ProfileKind;
+
 typedef struct {
     float r;
     float y;
@@ -135,6 +141,15 @@ static Vec3 vec3_rot_y(Vec3 v, float cos_yaw, float sin_yaw) {
     return out;
 }
 
+static Vec3 vec3_rot_x(Vec3 v, float cos_p, float sin_p) {
+    Vec3 out = {
+        v.x,
+        cos_p * v.y - sin_p * v.z,
+        sin_p * v.y + cos_p * v.z
+    };
+    return out;
+}
+
 static Vec3 lathe_analytical_normal(float dr_ds, float dy_ds, float theta) {
     float c = cosf(theta);
     float s = sinf(theta);
@@ -145,6 +160,50 @@ static Vec3 lathe_analytical_normal(float dr_ds, float dy_ds, float theta) {
         sign * dy_ds * s
     };
     return vec3_norm(n);
+}
+
+static int parse_profile_kind(const char *name, ProfileKind *out_kind) {
+    if (!name || !out_kind) {
+        return -1;
+    }
+    if (strcmp(name, "wave") == 0) {
+        *out_kind = PROFILE_WAVE;
+        return 0;
+    }
+    if (strcmp(name, "vase") == 0) {
+        *out_kind = PROFILE_VASE;
+        return 0;
+    }
+    if (strcmp(name, "spool") == 0) {
+        *out_kind = PROFILE_SPOOL;
+        return 0;
+    }
+    return -1;
+}
+
+static void fill_profile(LatheProfilePoint *profile, size_t steps, ProfileKind kind) {
+    for (size_t i = 0; i < steps; ++i) {
+        float t = (steps > 1) ? ((float)i / (float)(steps - 1)) : 0.0f;
+        profile[i].y = t * 4.0f;
+        float r_val = 0.85f;
+
+        if (kind == PROFILE_WAVE) {
+            r_val = 0.85f + 0.35f * sinf(t * (float)(3.0 * M_PI)) + 0.10f * cosf(t * (float)(8.0 * M_PI));
+        } else if (kind == PROFILE_VASE) {
+            float belly = sinf(t * (float)M_PI);
+            float neck_taper = 0.25f * powf(t, 2.0f);
+            float lip_flare = 0.18f * expf(-powf((t - 0.96f) / 0.05f, 2.0f));
+            r_val = 0.55f + 0.72f * belly - neck_taper + lip_flare;
+        } else {
+            float flange = 0.45f * (expf(-powf(t / 0.12f, 2.0f)) + expf(-powf((t - 1.0f) / 0.12f, 2.0f)));
+            r_val = 0.48f + flange;
+        }
+
+        if (!is_finite_f(r_val) || r_val < 0.08f) {
+            r_val = 0.08f;
+        }
+        profile[i].r = r_val;
+    }
 }
 
 static int build_lathe_mesh(
@@ -315,7 +374,6 @@ static int generate_weave_texture(
             if (shade < 0.0f) shade = 0.0f;
             if (shade > 1.0f) shade = 1.0f;
 
-            /* تن گرمِ کنترل‌شده بدون انحراف به آبی یا سبز سرد */
             float r_f = (0.88f * shade + 0.07f * warp_strand) * 255.0f;
             float g_f = (0.73f * shade + 0.05f * weft_strand) * 255.0f;
             float b_f = (0.50f * shade + 0.03f * micro_grain) * 255.0f;
@@ -390,25 +448,29 @@ static float edge_fn(float ax, float ay, float bx, float by, float cx, float cy)
     return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
 }
 
-static int render_lathe_zbuffer_yaw(
+static int render_lathe_zbuffer_camera(
     const LatheMesh *mesh,
     const FabricTexture *tex,
     Framebuffer *fb,
     Vec3 light_dir,
     float cam_dist,
+    float cam_y,
+    float cam_pitch_rad,
     float yaw_rad
 ) {
-    if (!mesh || !tex || !fb || cam_dist <= 0.5f || !is_finite_f(yaw_rad)) {
+    if (!mesh || !tex || !fb || cam_dist <= 0.5f ||
+        !is_finite_f(cam_y) || !is_finite_f(cam_pitch_rad) || !is_finite_f(yaw_rad)) {
         return -1;
     }
 
     float cos_yaw = cosf(yaw_rad);
     float sin_yaw = sinf(yaw_rad);
+    float cos_p = cosf(cam_pitch_rad);
+    float sin_p = sinf(cam_pitch_rad);
 
     Vec3 L = vec3_norm(light_dir);
-    Vec3 V = vec3_norm((Vec3){0.0f, 0.25f, 1.0f});
+    Vec3 V = vec3_norm((Vec3){0.0f, sin_p * 0.6f + 0.25f, cos_p});
 
-    /* رنگ نور گرم و متعادل برای جلوگیری از سایه سرد یا آبی */
     const float light_r = 1.04f;
     const float light_g = 0.96f;
     const float light_b = 0.84f;
@@ -422,25 +484,33 @@ static int render_lathe_zbuffer_yaw(
         uint32_t i1 = mesh->tris[t].i1;
         uint32_t i2 = mesh->tris[t].i2;
 
-        Vec3 p0 = vec3_rot_y(mesh->positions[i0], cos_yaw, sin_yaw);
-        Vec3 p1 = vec3_rot_y(mesh->positions[i1], cos_yaw, sin_yaw);
-        Vec3 p2 = vec3_rot_y(mesh->positions[i2], cos_yaw, sin_yaw);
+        Vec3 w0_p = vec3_rot_y(mesh->positions[i0], cos_yaw, sin_yaw);
+        Vec3 w1_p = vec3_rot_y(mesh->positions[i1], cos_yaw, sin_yaw);
+        Vec3 w2_p = vec3_rot_y(mesh->positions[i2], cos_yaw, sin_yaw);
 
-        float z0 = p0.z + cam_dist;
-        float z1 = p1.z + cam_dist;
-        float z2 = p2.z + cam_dist;
+        w0_p.y -= cam_y;
+        w1_p.y -= cam_y;
+        w2_p.y -= cam_y;
+
+        Vec3 c0_p = vec3_rot_x(w0_p, cos_p, sin_p);
+        Vec3 c1_p = vec3_rot_x(w1_p, cos_p, sin_p);
+        Vec3 c2_p = vec3_rot_x(w2_p, cos_p, sin_p);
+
+        float z0 = c0_p.z + cam_dist;
+        float z1 = c1_p.z + cam_dist;
+        float z2 = c2_p.z + cam_dist;
         if (z0 <= 0.1f || z1 <= 0.1f || z2 <= 0.1f) {
             continue;
         }
 
-        float sx0 = w * 0.5f + (p0.x * fov_scale) / z0;
-        float sy0 = h * 0.5f - ((p0.y - 2.0f) * fov_scale) / z0;
+        float sx0 = w * 0.5f + (c0_p.x * fov_scale) / z0;
+        float sy0 = h * 0.5f - (c0_p.y * fov_scale) / z0;
 
-        float sx1 = w * 0.5f + (p1.x * fov_scale) / z1;
-        float sy1 = h * 0.5f - ((p1.y - 2.0f) * fov_scale) / z1;
+        float sx1 = w * 0.5f + (c1_p.x * fov_scale) / z1;
+        float sy1 = h * 0.5f - (c1_p.y * fov_scale) / z1;
 
-        float sx2 = w * 0.5f + (p2.x * fov_scale) / z2;
-        float sy2 = h * 0.5f - ((p2.y - 2.0f) * fov_scale) / z2;
+        float sx2 = w * 0.5f + (c2_p.x * fov_scale) / z2;
+        float sy2 = h * 0.5f - (c2_p.y * fov_scale) / z2;
 
         float area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2);
         if (!is_finite_f(area) || fabsf(area) <= 1e-6f) {
@@ -464,26 +534,26 @@ static int render_lathe_zbuffer_yaw(
 
         float inv_area = 1.0f / area;
 
-        Vec3 n0 = vec3_rot_y(mesh->normals[i0], cos_yaw, sin_yaw);
-        Vec3 n1 = vec3_rot_y(mesh->normals[i1], cos_yaw, sin_yaw);
-        Vec3 n2 = vec3_rot_y(mesh->normals[i2], cos_yaw, sin_yaw);
+        Vec3 n0 = vec3_rot_x(vec3_rot_y(mesh->normals[i0], cos_yaw, sin_yaw), cos_p, sin_p);
+        Vec3 n1 = vec3_rot_x(vec3_rot_y(mesh->normals[i1], cos_yaw, sin_yaw), cos_p, sin_p);
+        Vec3 n2 = vec3_rot_x(vec3_rot_y(mesh->normals[i2], cos_yaw, sin_yaw), cos_p, sin_p);
 
         for (int32_t py = y0; py <= y1; ++py) {
             float cy = (float)py + 0.5f;
             for (int32_t px = x0; px <= x1; ++px) {
                 float cx = (float)px + 0.5f;
 
-                float w0 = edge_fn(sx1, sy1, sx2, sy2, cx, cy) * inv_area;
-                float w1 = edge_fn(sx2, sy2, sx0, sy0, cx, cy) * inv_area;
-                float w2 = 1.0f - w0 - w1;
+                float bw0 = edge_fn(sx1, sy1, sx2, sy2, cx, cy) * inv_area;
+                float bw1 = edge_fn(sx2, sy2, sx0, sy0, cx, cy) * inv_area;
+                float bw2 = 1.0f - bw0 - bw1;
 
-                int inside = ((w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) ||
-                              (w0 <= 0.0f && w1 <= 0.0f && w2 <= 0.0f)) ? 1 : 0;
+                int inside = ((bw0 >= 0.0f && bw1 >= 0.0f && bw2 >= 0.0f) ||
+                              (bw0 <= 0.0f && bw1 <= 0.0f && bw2 <= 0.0f)) ? 1 : 0;
                 if (!inside) {
                     continue;
                 }
 
-                float depth = w0 * z0 + w1 * z1 + w2 * z2;
+                float depth = bw0 * z0 + bw1 * z1 + bw2 * z2;
                 if (!is_finite_f(depth) || depth <= 0.1f) {
                     return -2;
                 }
@@ -493,8 +563,8 @@ static int render_lathe_zbuffer_yaw(
                     continue;
                 }
 
-                float u = w0 * mesh->uvs[i0].u + w1 * mesh->uvs[i1].u + w2 * mesh->uvs[i2].u;
-                float v = w0 * mesh->uvs[i0].v + w1 * mesh->uvs[i1].v + w2 * mesh->uvs[i2].v;
+                float u = bw0 * mesh->uvs[i0].u + bw1 * mesh->uvs[i1].u + bw2 * mesh->uvs[i2].u;
+                float v = bw0 * mesh->uvs[i0].v + bw1 * mesh->uvs[i1].v + bw2 * mesh->uvs[i2].v;
 
                 Vec3 tex_c = {1.0f, 1.0f, 1.0f};
                 if (sample_texture_strict(tex, u, v, &tex_c) != 0) {
@@ -502,9 +572,9 @@ static int render_lathe_zbuffer_yaw(
                 }
 
                 Vec3 n = vec3_norm((Vec3){
-                    w0 * n0.x + w1 * n1.x + w2 * n2.x,
-                    w0 * n0.y + w1 * n1.y + w2 * n2.y,
-                    w0 * n0.z + w1 * n1.z + w2 * n2.z
+                    bw0 * n0.x + bw1 * n1.x + bw2 * n2.x,
+                    bw0 * n0.y + bw1 * n1.y + bw2 * n2.y,
+                    bw0 * n0.z + bw1 * n1.z + bw2 * n2.z
                 });
 
                 float ndotl = fabsf(vec3_dot(n, L));
@@ -564,7 +634,11 @@ int main(int argc, char **argv) {
     uint32_t height = 640;
     uint32_t frames = 1;
     float yaw_deg = 0.0f;
+    float cam_y = 2.0f;
+    float cam_pitch_deg = 0.0f;
+    float cam_dist = 4.8f;
     float weave_freq = 18.0f;
+    ProfileKind profile_kind = PROFILE_WAVE;
     const char *ppm_prefix = NULL;
 
     for (int i = 1; i < argc; ++i) {
@@ -580,15 +654,28 @@ int main(int argc, char **argv) {
             frames = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--yaw") == 0 && i + 1 < argc) {
             yaw_deg = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--cam-y") == 0 && i + 1 < argc) {
+            cam_y = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--cam-pitch") == 0 && i + 1 < argc) {
+            cam_pitch_deg = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--cam-dist") == 0 && i + 1 < argc) {
+            cam_dist = strtof(argv[++i], NULL);
         } else if (strcmp(argv[i], "--weave") == 0 && i + 1 < argc) {
             weave_freq = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
+            if (parse_profile_kind(argv[++i], &profile_kind) != 0) {
+                fprintf(stderr, "Unknown profile (use wave|vase|spool)\n");
+                return 1;
+            }
         } else if (strcmp(argv[i], "--ppm-prefix") == 0 && i + 1 < argc) {
             ppm_prefix = argv[++i];
         }
     }
 
-    if (frames == 0 || frames > 360 || !is_finite_f(yaw_deg)) {
-        fprintf(stderr, "Invalid frame/yaw arguments\n");
+    if (frames == 0 || frames > 360 || !is_finite_f(yaw_deg) ||
+        !is_finite_f(cam_y) || !is_finite_f(cam_pitch_deg) ||
+        !is_finite_f(cam_dist) || cam_dist <= 0.5f) {
+        fprintf(stderr, "Invalid camera/frame/yaw arguments\n");
         return 1;
     }
 
@@ -607,14 +694,7 @@ int main(int argc, char **argv) {
         return 3;
     }
 
-    for (size_t i = 0; i < profile_steps; ++i) {
-        float t = (float)i / (float)(profile_steps - 1);
-        profile[i].y = t * 4.0f;
-        profile[i].r = 0.85f + 0.35f * sinf(t * (float)(3.0 * M_PI)) + 0.10f * cosf(t * (float)(8.0 * M_PI));
-        if (profile[i].r < 0.08f) {
-            profile[i].r = 0.08f;
-        }
-    }
+    fill_profile(profile, profile_steps, profile_kind);
 
     FabricTexture tex;
     if (generate_weave_texture(&arena, 512u, 512u, weave_freq, &tex) != 0) {
@@ -638,6 +718,7 @@ int main(int argc, char **argv) {
         return 6;
     }
 
+    float pitch_rad = cam_pitch_deg * (float)(M_PI / 180.0);
     double t0 = now_sec();
     size_t px_total = (size_t)fb.width * (size_t)fb.height;
     uint64_t total_shaded = 0;
@@ -647,7 +728,8 @@ int main(int argc, char **argv) {
         float cur_rad = cur_deg * (float)(M_PI / 180.0);
 
         fb_clear(&fb, 26u, 22u, 20u);
-        int r_rc = render_lathe_zbuffer_yaw(&mesh, &tex, &fb, (Vec3){0.55f, 0.75f, 0.75f}, 4.8f, cur_rad);
+        int r_rc = render_lathe_zbuffer_camera(
+            &mesh, &tex, &fb, (Vec3){0.55f, 0.75f, 0.75f}, cam_dist, cam_y, pitch_rad, cur_rad);
         if (r_rc != 0) {
             fprintf(stderr, "Frame %u render failed with code %d\n", f, r_rc);
             arena_free(&arena);
@@ -684,7 +766,8 @@ int main(int argc, char **argv) {
     }
 
     double elapsed = now_sec() - t0;
-    printf("TURNTABLE_OK | frames=%u verts=%u tris=%u total_shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
+    printf("PROFILE_RENDER_OK | profile=%d frames=%u verts=%u tris=%u shaded_px=%llu time=%.4fs arena_used_MB=%.2f\n",
+           (int)profile_kind,
            frames,
            mesh.vertex_count,
            mesh.tri_count,
