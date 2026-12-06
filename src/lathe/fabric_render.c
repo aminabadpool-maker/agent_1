@@ -1,0 +1,662 @@
+#define _POSIX_C_SOURCE 200809L
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+typedef struct {
+    float r;
+    float y;
+} LatheProfilePoint;
+
+typedef struct {
+    float x, y, z;
+} Vec3;
+
+typedef struct {
+    float u, v;
+} Vec2;
+
+typedef struct {
+    uint32_t i0, i1, i2;
+} TriIndices;
+
+typedef struct {
+    uint8_t *raw_buf;
+    uint8_t *base;
+    size_t capacity;
+    size_t offset;
+} Arena;
+
+typedef struct {
+    uint8_t *rgb;
+    uint32_t width;
+    uint32_t height;
+} FabricTexture;
+
+typedef struct {
+    float *zbuf;
+    uint8_t *color;
+    uint32_t width;
+    uint32_t height;
+} Framebuffer;
+
+typedef struct {
+    const Vec3 *positions;
+    const Vec3 *normals;
+    const Vec2 *uvs;
+    const TriIndices *tris;
+    uint32_t vertex_count;
+    uint32_t tri_count;
+    double total_arc_length;
+} LatheMesh;
+
+static int arena_init(Arena *a, size_t cap, size_t base_align) {
+    if (!a || cap == 0 || base_align == 0 || (base_align & (base_align - 1u)) != 0) {
+        return -1;
+    }
+    size_t alloc_size = cap + base_align;
+    uint8_t *raw = (uint8_t *)malloc(alloc_size);
+    if (!raw) {
+        return -2;
+    }
+    uintptr_t raw_addr = (uintptr_t)raw;
+    uintptr_t mask = (uintptr_t)base_align - 1u;
+    uintptr_t aligned_addr = (raw_addr + mask) & ~mask;
+
+    a->raw_buf = raw;
+    a->base = (uint8_t *)aligned_addr;
+    a->capacity = cap;
+    a->offset = 0;
+    return 0;
+}
+
+static void arena_free(Arena *a) {
+    if (!a) {
+        return;
+    }
+    free(a->raw_buf);
+    a->raw_buf = NULL;
+    a->base = NULL;
+    a->capacity = 0;
+    a->offset = 0;
+}
+
+static void *arena_alloc_aligned(Arena *a, size_t size, size_t align) {
+    if (!a || !a->base || size == 0 || align == 0 || (align & (align - 1u)) != 0) {
+        return NULL;
+    }
+    uintptr_t current = (uintptr_t)a->base + (uintptr_t)a->offset;
+    uintptr_t mask = (uintptr_t)align - 1u;
+    uintptr_t aligned = (current + mask) & ~mask;
+    if (aligned < (uintptr_t)a->base) {
+        return NULL;
+    }
+    size_t pad_and_size = (size_t)(aligned - (uintptr_t)a->base);
+    if (size > a->capacity || pad_and_size > a->capacity - size) {
+        return NULL;
+    }
+    a->offset = pad_and_size + size;
+    return (void *)aligned;
+}
+
+static int is_finite_f(float x) {
+    return isfinite(x) ? 1 : 0;
+}
+
+static Vec3 vec3_norm(Vec3 v) {
+    float len2 = v.x * v.x + v.y * v.y + v.z * v.z;
+    if (!is_finite_f(len2) || len2 <= 1e-12f) {
+        Vec3 fallback = {0.0f, 1.0f, 0.0f};
+        return fallback;
+    }
+    float inv_len = 1.0f / sqrtf(len2);
+    Vec3 out = {v.x * inv_len, v.y * inv_len, v.z * inv_len};
+    return out;
+}
+
+static float vec3_dot(Vec3 a, Vec3 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+static Vec3 lathe_analytical_normal(float dr_ds, float dy_ds, float theta) {
+    float c = cosf(theta);
+    float s = sinf(theta);
+    float sign = (dy_ds >= 0.0f) ? 1.0f : -1.0f;
+    Vec3 n = {
+        sign * dy_ds * c,
+        -sign * dr_ds,
+        sign * dy_ds * s
+    };
+    return vec3_norm(n);
+}
+
+static int build_lathe_mesh(
+    Arena *arena,
+    const LatheProfilePoint *profile,
+    size_t profile_count,
+    uint32_t radial_segments,
+    float u_tile_scale,
+    float v_tile_scale,
+    LatheMesh *out_mesh
+) {
+    if (!arena || !profile || profile_count < 2 || radial_segments < 3 || !out_mesh) {
+        return -1;
+    }
+    if (!is_finite_f(u_tile_scale) || !is_finite_f(v_tile_scale) ||
+        u_tile_scale <= 0.0f || v_tile_scale <= 0.0f) {
+        return -1;
+    }
+
+    for (size_t i = 0; i < profile_count; ++i) {
+        if (!is_finite_f(profile[i].r) || !is_finite_f(profile[i].y) || profile[i].r < 0.0f) {
+            return -1;
+        }
+    }
+
+    double *arc_s = (double *)arena_alloc_aligned(arena, profile_count * sizeof(double), 64);
+    float *dr_ds_arr = (float *)arena_alloc_aligned(arena, profile_count * sizeof(float), 64);
+    float *dy_ds_arr = (float *)arena_alloc_aligned(arena, profile_count * sizeof(float), 64);
+    if (!arc_s || !dr_ds_arr || !dy_ds_arr) {
+        return -2;
+    }
+
+    arc_s[0] = 0.0;
+    for (size_t i = 1; i < profile_count; ++i) {
+        double dr = (double)profile[i].r - (double)profile[i - 1].r;
+        double dy = (double)profile[i].y - (double)profile[i - 1].y;
+        arc_s[i] = arc_s[i - 1] + sqrt(dr * dr + dy * dy);
+    }
+
+    double total_len = arc_s[profile_count - 1];
+    if (!isfinite(total_len) || total_len <= 1e-9) {
+        return -3;
+    }
+
+    for (size_t i = 0; i < profile_count; ++i) {
+        size_t i_prev = (i == 0) ? 0 : (i - 1);
+        size_t i_next = (i + 1 == profile_count) ? (profile_count - 1) : (i + 1);
+        double ds = arc_s[i_next] - arc_s[i_prev];
+        if (ds <= 1e-9) {
+            dr_ds_arr[i] = 0.0f;
+            dy_ds_arr[i] = 1.0f;
+        } else {
+            double dr = (double)profile[i_next].r - (double)profile[i_prev].r;
+            double dy = (double)profile[i_next].y - (double)profile[i_prev].y;
+            double inv_ds = 1.0 / ds;
+            dr_ds_arr[i] = (float)(dr * inv_ds);
+            dy_ds_arr[i] = (float)(dy * inv_ds);
+        }
+    }
+
+    uint32_t rings = (uint32_t)profile_count;
+    uint32_t cols = radial_segments + 1;
+    uint32_t vertex_count = rings * cols;
+    uint32_t tri_count = (rings - 1) * radial_segments * 2;
+
+    Vec3 *positions = (Vec3 *)arena_alloc_aligned(arena, (size_t)vertex_count * sizeof(Vec3), 64);
+    Vec3 *normals = (Vec3 *)arena_alloc_aligned(arena, (size_t)vertex_count * sizeof(Vec3), 64);
+    Vec2 *uvs = (Vec2 *)arena_alloc_aligned(arena, (size_t)vertex_count * sizeof(Vec2), 64);
+    TriIndices *tris = (TriIndices *)arena_alloc_aligned(arena, (size_t)tri_count * sizeof(TriIndices), 64);
+
+    if (!positions || !normals || !uvs || !tris) {
+        return -4;
+    }
+
+    for (uint32_t r_idx = 0; r_idx < rings; ++r_idx) {
+        float radius = profile[r_idx].r;
+        float y_val = profile[r_idx].y;
+        float v_coord = (float)((arc_s[r_idx] / total_len) * (double)v_tile_scale);
+        float circ_factor = (float)((2.0 * M_PI * (double)radius) / total_len);
+        float u_span = (circ_factor > 1e-4f) ? (circ_factor * u_tile_scale) : u_tile_scale;
+
+        for (uint32_t c_idx = 0; c_idx < cols; ++c_idx) {
+            float t_norm = (float)c_idx / (float)radial_segments;
+            float theta = t_norm * (float)(2.0 * M_PI);
+            float cos_t = cosf(theta);
+            float sin_t = sinf(theta);
+
+            uint32_t v_id = r_idx * cols + c_idx;
+            positions[v_id].x = radius * cos_t;
+            positions[v_id].y = y_val;
+            positions[v_id].z = radius * sin_t;
+
+            normals[v_id] = lathe_analytical_normal(dr_ds_arr[r_idx], dy_ds_arr[r_idx], theta);
+
+            uvs[v_id].u = t_norm * u_span;
+            uvs[v_id].v = v_coord;
+        }
+    }
+
+    uint32_t t_ptr = 0;
+    for (uint32_t r_idx = 0; r_idx < rings - 1; ++r_idx) {
+        for (uint32_t c_idx = 0; c_idx < radial_segments; ++c_idx) {
+            uint32_t a = r_idx * cols + c_idx;
+            uint32_t b = (r_idx + 1) * cols + c_idx;
+            uint32_t c = (r_idx + 1) * cols + (c_idx + 1);
+            uint32_t d = r_idx * cols + (c_idx + 1);
+
+            tris[t_ptr].i0 = a;
+            tris[t_ptr].i1 = b;
+            tris[t_ptr].i2 = c;
+            t_ptr++;
+
+            tris[t_ptr].i0 = a;
+            tris[t_ptr].i1 = c;
+            tris[t_ptr].i2 = d;
+            t_ptr++;
+        }
+    }
+
+    out_mesh->positions = positions;
+    out_mesh->normals = normals;
+    out_mesh->uvs = uvs;
+    out_mesh->tris = tris;
+    out_mesh->vertex_count = vertex_count;
+    out_mesh->tri_count = tri_count;
+    out_mesh->total_arc_length = total_len;
+    return 0;
+}
+
+static int generate_weave_texture(
+    Arena *arena,
+    uint32_t width,
+    uint32_t height,
+    float weave_freq,
+    FabricTexture *out_tex
+) {
+    if (!arena || !out_tex || width < 8 || height < 8 || width > 4096 || height > 4096) {
+        return -1;
+    }
+    if (!is_finite_f(weave_freq) || weave_freq < 1.0f || weave_freq > 256.0f) {
+        return -1;
+    }
+
+    size_t byte_count = (size_t)width * (size_t)height * 3u;
+    uint8_t *buf = (uint8_t *)arena_alloc_aligned(arena, byte_count, 64);
+    if (!buf) {
+        return -2;
+    }
+
+    /* پارچه بافت جناغی/تاروپودی با برجستگی رشته و عمق شیار */
+    for (uint32_t y = 0; y < height; ++y) {
+        float v = ((float)y + 0.5f) / (float)height;
+        for (uint32_t x = 0; x < width; ++x) {
+            float u = ((float)x + 0.5f) / (float)width;
+
+            float warp_phase = u * weave_freq * 2.0f * (float)M_PI;
+            float weft_phase = v * weave_freq * 2.0f * (float)M_PI;
+
+            float warp_strand = 0.5f + 0.5f * cosf(warp_phase);
+            float weft_strand = 0.5f + 0.5f * cosf(weft_phase);
+            float micro_grain = 0.5f + 0.5f * sinf((u * 8.0f + v * 8.0f) * weave_freq * (float)M_PI);
+
+            int checker = (((int)floorf(u * weave_freq)) + ((int)floorf(v * weave_freq))) & 1;
+            float strand_mix = (checker == 0)
+                ? (0.70f * warp_strand + 0.30f * weft_strand)
+                : (0.70f * weft_strand + 0.30f * warp_strand);
+
+            float shade = 0.35f + 0.55f * strand_mix + 0.10f * micro_grain;
+            if (shade < 0.0f) shade = 0.0f;
+            if (shade > 1.0f) shade = 1.0f;
+
+            /* تن گرمِ پارچه با کنتراست شفاف برای تشخیص کشیدگی یا خطا */
+            float r_f = (0.86f * shade + 0.08f * warp_strand) * 255.0f;
+            float g_f = (0.74f * shade + 0.06f * weft_strand) * 255.0f;
+            float b_f = (0.58f * shade + 0.05f * micro_grain) * 255.0f;
+
+            size_t idx = ((size_t)y * (size_t)width + (size_t)x) * 3u;
+            buf[idx + 0u] = (uint8_t)(r_f > 255.0f ? 255.0f : (r_f < 0.0f ? 0.0f : r_f));
+            buf[idx + 1u] = (uint8_t)(g_f > 255.0f ? 255.0f : (g_f < 0.0f ? 0.0f : g_f));
+            buf[idx + 2u] = (uint8_t)(b_f > 255.0f ? 255.0f : (b_f < 0.0f ? 0.0f : b_f));
+        }
+    }
+
+    out_tex->rgb = buf;
+    out_tex->width = width;
+    out_tex->height = height;
+    return 0;
+}
+
+static int sample_texture_strict(const FabricTexture *tex, float u, float v, Vec3 *out_rgb) {
+    if (!tex || !tex->rgb || !out_rgb || tex->width == 0 || tex->height == 0) {
+        return -1;
+    }
+    if (!is_finite_f(u) || !is_finite_f(v)) {
+        return -2;
+    }
+
+    /* تکرار بدون درز در محدوده [0, 1) */
+    float u_wrap = u - floorf(u);
+    float v_wrap = v - floorf(v);
+    if (u_wrap < 0.0f) u_wrap += 1.0f;
+    if (v_wrap < 0.0f) v_wrap += 1.0f;
+    if (u_wrap >= 1.0f) u_wrap = 0.0f;
+    if (v_wrap >= 1.0f) v_wrap = 0.0f;
+
+    uint32_t x = (uint32_t)(u_wrap * (float)tex->width);
+    uint32_t y = (uint32_t)(v_wrap * (float)tex->height);
+    if (x >= tex->width) x = tex->width - 1u;
+    if (y >= tex->height) y = tex->height - 1u;
+
+    size_t idx = ((size_t)y * (size_t)tex->width + (size_t)x) * 3u;
+    out_rgb->x = (float)tex->rgb[idx + 0u] / 255.0f;
+    out_rgb->y = (float)tex->rgb[idx + 1u] / 255.0f;
+    out_rgb->z = (float)tex->rgb[idx + 2u] / 255.0f;
+    return 0;
+}
+
+static int fb_init(Arena *arena, uint32_t w, uint32_t h, Framebuffer *fb) {
+    if (!arena || !fb || w < 16 || h < 16 || w > 4096 || h > 4096) {
+        return -1;
+    }
+    size_t px_count = (size_t)w * (size_t)h;
+    fb->zbuf = (float *)arena_alloc_aligned(arena, px_count * sizeof(float), 64);
+    fb->color = (uint8_t *)arena_alloc_aligned(arena, px_count * 3u, 64);
+    if (!fb->zbuf || !fb->color) {
+        return -2;
+    }
+    fb->width = w;
+    fb->height = h;
+    return 0;
+}
+
+static void fb_clear(Framebuffer *fb, uint8_t bg_r, uint8_t bg_g, uint8_t bg_b) {
+    size_t px_count = (size_t)fb->width * (size_t)fb->height;
+    for (size_t i = 0; i < px_count; ++i) {
+        fb->zbuf[i] = 1e30f;
+        size_t c_idx = i * 3u;
+        fb->color[c_idx + 0u] = bg_r;
+        fb->color[c_idx + 1u] = bg_g;
+        fb->color[c_idx + 2u] = bg_b;
+    }
+}
+
+static float edge_fn(float ax, float ay, float bx, float by, float cx, float cy) {
+    return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
+}
+
+static int render_lathe_zbuffer(
+    const LatheMesh *mesh,
+    const FabricTexture *tex,
+    Framebuffer *fb,
+    Vec3 light_dir,
+    float cam_dist
+) {
+    if (!mesh || !tex || !fb || cam_dist <= 0.5f) {
+        return -1;
+    }
+
+    Vec3 L = vec3_norm(light_dir);
+    Vec3 V = vec3_norm((Vec3){0.0f, 0.25f, 1.0f});
+
+    float w = (float)fb->width;
+    float h = (float)fb->height;
+    float fov_scale = 0.65f * (w < h ? w : h);
+
+    for (uint32_t t = 0; t < mesh->tri_count; ++t) {
+        uint32_t i0 = mesh->tris[t].i0;
+        uint32_t i1 = mesh->tris[t].i1;
+        uint32_t i2 = mesh->tris[t].i2;
+
+        Vec3 p0 = mesh->positions[i0];
+        Vec3 p1 = mesh->positions[i1];
+        Vec3 p2 = mesh->positions[i2];
+
+        float z0 = p0.z + cam_dist;
+        float z1 = p1.z + cam_dist;
+        float z2 = p2.z + cam_dist;
+        if (z0 <= 0.1f || z1 <= 0.1f || z2 <= 0.1f) {
+            continue;
+        }
+
+        float sx0 = w * 0.5f + (p0.x * fov_scale) / z0;
+        float sy0 = h * 0.5f - ((p0.y - 2.0f) * fov_scale) / z0;
+
+        float sx1 = w * 0.5f + (p1.x * fov_scale) / z1;
+        float sy1 = h * 0.5f - ((p1.y - 2.0f) * fov_scale) / z1;
+
+        float sx2 = w * 0.5f + (p2.x * fov_scale) / z2;
+        float sy2 = h * 0.5f - ((p2.y - 2.0f) * fov_scale) / z2;
+
+        float area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2);
+        if (!is_finite_f(area) || fabsf(area) <= 1e-6f) {
+            continue;
+        }
+
+        float min_x_f = floorf(fminf(sx0, fminf(sx1, sx2)));
+        float max_x_f = ceilf(fmaxf(sx0, fmaxf(sx1, sx2)));
+        float min_y_f = floorf(fminf(sy0, fminf(sy1, sy2)));
+        float max_y_f = ceilf(fmaxf(sy0, fmaxf(sy1, sy2)));
+
+        int32_t x0 = (int32_t)min_x_f;
+        int32_t x1 = (int32_t)max_x_f;
+        int32_t y0 = (int32_t)min_y_f;
+        int32_t y1 = (int32_t)max_y_f;
+
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 >= (int32_t)fb->width) x1 = (int32_t)fb->width - 1;
+        if (y1 >= (int32_t)fb->height) y1 = (int32_t)fb->height - 1;
+
+        float inv_area = 1.0f / area;
+
+        for (int32_t py = y0; py <= y1; ++py) {
+            float cy = (float)py + 0.5f;
+            for (int32_t px = x0; px <= x1; ++px) {
+                float cx = (float)px + 0.5f;
+
+                float w0 = edge_fn(sx1, sy1, sx2, sy2, cx, cy) * inv_area;
+                float w1 = edge_fn(sx2, sy2, sx0, sy0, cx, cy) * inv_area;
+                float w2 = 1.0f - w0 - w1;
+
+                int inside = ((w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) ||
+                              (w0 <= 0.0f && w1 <= 0.0f && w2 <= 0.0f)) ? 1 : 0;
+                if (!inside) {
+                    continue;
+                }
+
+                float depth = w0 * z0 + w1 * z1 + w2 * z2;
+                if (!is_finite_f(depth) || depth <= 0.1f) {
+                    return -2;
+                }
+
+                size_t p_idx = (size_t)py * (size_t)fb->width + (size_t)px;
+                if (depth >= fb->zbuf[p_idx]) {
+                    continue;
+                }
+
+                float u = w0 * mesh->uvs[i0].u + w1 * mesh->uvs[i1].u + w2 * mesh->uvs[i2].u;
+                float v = w0 * mesh->uvs[i0].v + w1 * mesh->uvs[i1].v + w2 * mesh->uvs[i2].v;
+
+                Vec3 tex_c = {1.0f, 1.0f, 1.0f};
+                if (sample_texture_strict(tex, u, v, &tex_c) != 0) {
+                    return -3;
+                }
+
+                Vec3 n = vec3_norm((Vec3){
+                    w0 * mesh->normals[i0].x + w1 * mesh->normals[i1].x + w2 * mesh->normals[i2].x,
+                    w0 * mesh->normals[i0].y + w1 * mesh->normals[i1].y + w2 * mesh->normals[i2].y,
+                    w0 * mesh->normals[i0].z + w1 * mesh->normals[i1].z + w2 * mesh->normals[i2].z
+                });
+
+                float ndotl = fabsf(vec3_dot(n, L));
+                Vec3 H = vec3_norm((Vec3){L.x + V.x, L.y + V.y, L.z + V.z});
+                float ndoth = fmaxf(0.0f, vec3_dot(n, H));
+                float spec = powf(ndoth, 24.0f) * 0.22f;
+
+                float lit = 0.22f + 0.78f * ndotl;
+                float r_out = (tex_c.x * lit + spec) * 255.0f;
+                float g_out = (tex_c.y * lit + spec) * 255.0f;
+                float b_out = (tex_c.z * lit + spec) * 255.0f;
+
+                if (!is_finite_f(r_out) || !is_finite_f(g_out) || !is_finite_f(b_out)) {
+                    return -4;
+                }
+
+                fb->zbuf[p_idx] = depth;
+                size_t c_idx = p_idx * 3u;
+                fb->color[c_idx + 0u] = (uint8_t)(r_out > 255.0f ? 255.0f : (r_out < 0.0f ? 0.0f : r_out));
+                fb->color[c_idx + 1u] = (uint8_t)(g_out > 255.0f ? 255.0f : (g_out < 0.0f ? 0.0f : g_out));
+                fb->color[c_idx + 2u] = (uint8_t)(b_out > 255.0f ? 255.0f : (b_out < 0.0f ? 0.0f : b_out));
+            }
+        }
+    }
+
+    return 0;
+}
+
+static int write_ppm_p6(const Framebuffer *fb, const char *path) {
+    if (!fb || !fb->color || !path) {
+        return -1;
+    }
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        return -2;
+    }
+    if (fprintf(fp, "P6\n%u %u\n255\n", fb->width, fb->height) < 0) {
+        fclose(fp);
+        return -3;
+    }
+    size_t expected = (size_t)fb->width * (size_t)fb->height * 3u;
+    size_t written = fwrite(fb->color, 1u, expected, fp);
+    fclose(fp);
+    return (written == expected) ? 0 : -4;
+}
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+int main(int argc, char **argv) {
+    size_t profile_steps = 128;
+    uint32_t radial_segments = 128;
+    uint32_t width = 640;
+    uint32_t height = 640;
+    float weave_freq = 18.0f;
+    const char *ppm_out = NULL;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) {
+            profile_steps = (size_t)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--segments") == 0 && i + 1 < argc) {
+            radial_segments = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            width = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            height = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--weave") == 0 && i + 1 < argc) {
+            weave_freq = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) {
+            ppm_out = argv[++i];
+        }
+    }
+
+    const size_t arena_bytes = 256u * 1024u * 1024u;
+    Arena arena;
+    if (arena_init(&arena, arena_bytes, 64u) != 0) {
+        fprintf(stderr, "Arena init failed\n");
+        return 1;
+    }
+
+    LatheProfilePoint *profile = (LatheProfilePoint *)arena_alloc_aligned(
+        &arena, profile_steps * sizeof(LatheProfilePoint), 64);
+    if (!profile) {
+        fprintf(stderr, "Profile alloc failed\n");
+        arena_free(&arena);
+        return 2;
+    }
+
+    for (size_t i = 0; i < profile_steps; ++i) {
+        float t = (float)i / (float)(profile_steps - 1);
+        profile[i].y = t * 4.0f;
+        profile[i].r = 0.85f + 0.35f * sinf(t * (float)(3.0 * M_PI)) + 0.10f * cosf(t * (float)(8.0 * M_PI));
+        if (profile[i].r < 0.08f) {
+            profile[i].r = 0.08f;
+        }
+    }
+
+    FabricTexture tex;
+    if (generate_weave_texture(&arena, 512u, 512u, weave_freq, &tex) != 0) {
+        fprintf(stderr, "Weave texture generation failed\n");
+        arena_free(&arena);
+        return 3;
+    }
+
+    Framebuffer fb;
+    if (fb_init(&arena, width, height, &fb) != 0) {
+        fprintf(stderr, "Framebuffer alloc failed\n");
+        arena_free(&arena);
+        return 4;
+    }
+
+    double t0 = now_sec();
+    LatheMesh mesh;
+    memset(&mesh, 0, sizeof(mesh));
+    size_t checkpoint = arena.offset;
+
+    if (build_lathe_mesh(&arena, profile, profile_steps, radial_segments, 6.0f, 6.0f, &mesh) != 0) {
+        fprintf(stderr, "Lathe build failed\n");
+        arena_free(&arena);
+        return 5;
+    }
+
+    fb_clear(&fb, 24u, 28u, 36u);
+    int r_rc = render_lathe_zbuffer(&mesh, &tex, &fb, (Vec3){0.6f, 0.7f, 0.8f}, 4.8f);
+    if (r_rc != 0) {
+        fprintf(stderr, "Render failed with code %d\n", r_rc);
+        arena_free(&arena);
+        return 6;
+    }
+
+    double elapsed = now_sec() - t0;
+
+    /* ممیزی سخت‌گیرانه عمق و پیکسل‌های رندر شده */
+    uint32_t shaded_pixels = 0;
+    size_t px_total = (size_t)fb.width * (size_t)fb.height;
+    for (size_t i = 0; i < px_total; ++i) {
+        if (!is_finite_f(fb.zbuf[i])) {
+            fprintf(stderr, "Non-finite zbuf at %zu\n", i);
+            arena_free(&arena);
+            return 7;
+        }
+        if (fb.zbuf[i] < 1e29f) {
+            shaded_pixels++;
+        }
+    }
+
+    if (shaded_pixels == 0) {
+        fprintf(stderr, "Zero shaded pixels rendered\n");
+        arena_free(&arena);
+        return 8;
+    }
+
+    printf("FABRIC_RENDER_OK | verts=%u tris=%u shaded_px=%u/%zu time=%.4fs arena_used_MB=%.2f\n",
+           mesh.vertex_count,
+           mesh.tri_count,
+           shaded_pixels,
+           px_total,
+           elapsed,
+           (double)(checkpoint + (arena.offset - checkpoint)) / (1024.0 * 1024.0));
+
+    if (ppm_out) {
+        if (write_ppm_p6(&fb, ppm_out) != 0) {
+            fprintf(stderr, "PPM write failed: %s\n", ppm_out);
+            arena_free(&arena);
+            return 9;
+        }
+        printf("EXPORTED_PPM=%s\n", ppm_out);
+    }
+
+    arena_free(&arena);
+    return 0;
+}
