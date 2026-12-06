@@ -315,9 +315,10 @@ static int generate_weave_texture(
             if (shade < 0.0f) shade = 0.0f;
             if (shade > 1.0f) shade = 1.0f;
 
-            float r_f = (0.86f * shade + 0.08f * warp_strand) * 255.0f;
-            float g_f = (0.74f * shade + 0.06f * weft_strand) * 255.0f;
-            float b_f = (0.58f * shade + 0.05f * micro_grain) * 255.0f;
+            /* تن گرمِ کنترل‌شده بدون انحراف به آبی یا سبز سرد */
+            float r_f = (0.88f * shade + 0.07f * warp_strand) * 255.0f;
+            float g_f = (0.73f * shade + 0.05f * weft_strand) * 255.0f;
+            float b_f = (0.50f * shade + 0.03f * micro_grain) * 255.0f;
 
             size_t idx = ((size_t)y * (size_t)width + (size_t)x) * 3u;
             buf[idx + 0u] = (uint8_t)(r_f > 255.0f ? 255.0f : (r_f < 0.0f ? 0.0f : r_f));
@@ -406,6 +407,11 @@ static int render_lathe_zbuffer_yaw(
 
     Vec3 L = vec3_norm(light_dir);
     Vec3 V = vec3_norm((Vec3){0.0f, 0.25f, 1.0f});
+
+    /* رنگ نور گرم و متعادل برای جلوگیری از سایه سرد یا آبی */
+    const float light_r = 1.04f;
+    const float light_g = 0.96f;
+    const float light_b = 0.84f;
 
     float w = (float)fb->width;
     float h = (float)fb->height;
@@ -504,12 +510,12 @@ static int render_lathe_zbuffer_yaw(
                 float ndotl = fabsf(vec3_dot(n, L));
                 Vec3 H = vec3_norm((Vec3){L.x + V.x, L.y + V.y, L.z + V.z});
                 float ndoth = fmaxf(0.0f, vec3_dot(n, H));
-                float spec = powf(ndoth, 24.0f) * 0.22f;
+                float spec = powf(ndoth, 24.0f) * 0.18f;
 
-                float lit = 0.22f + 0.78f * ndotl;
-                float r_out = (tex_c.x * lit + spec) * 255.0f;
-                float g_out = (tex_c.y * lit + spec) * 255.0f;
-                float b_out = (tex_c.z * lit + spec) * 255.0f;
+                float lit = 0.24f + 0.76f * ndotl;
+                float r_out = (tex_c.x * lit * light_r + spec * light_r) * 255.0f;
+                float g_out = (tex_c.y * lit * light_g + spec * light_g) * 255.0f;
+                float b_out = (tex_c.z * lit * light_b + spec * light_b) * 255.0f;
 
                 if (!is_finite_f(r_out) || !is_finite_f(g_out) || !is_finite_f(b_out)) {
                     return -4;
@@ -640,8 +646,8 @@ int main(int argc, char **argv) {
         float cur_deg = yaw_deg + ((frames > 1) ? ((360.0f * (float)f) / (float)frames) : 0.0f);
         float cur_rad = cur_deg * (float)(M_PI / 180.0);
 
-        fb_clear(&fb, 24u, 28u, 36u);
-        int r_rc = render_lathe_zbuffer_yaw(&mesh, &tex, &fb, (Vec3){0.6f, 0.7f, 0.8f}, 4.8f, cur_rad);
+        fb_clear(&fb, 26u, 22u, 20u);
+        int r_rc = render_lathe_zbuffer_yaw(&mesh, &tex, &fb, (Vec3){0.55f, 0.75f, 0.75f}, 4.8f, cur_rad);
         if (r_rc != 0) {
             fprintf(stderr, "Frame %u render failed with code %d\n", f, r_rc);
             arena_free(&arena);
