@@ -41,3 +41,4 @@ __pycache__/
 /debug_*.sh
 /fix_*.sh
 /complete_*.sh
+.agent1_backups/
