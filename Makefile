@@ -21,3 +21,7 @@ clean:
 
 stress: all
 	./tests/stress_agent1.sh
+.PHONY: test
+
+test: all
+	./agent1 test
