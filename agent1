@@ -1,8 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOLS_DIR="$SCRIPT_DIR/tools"
+TASKS_FILE="${AGENT1_TASKS_FILE:-$HOME/.agent1_tasks.json}"
+
+ensure_tasks_file() {
+    if [ ! -f "$TASKS_FILE" ]; then
+        printf '[]\n' > "$TASKS_FILE"
+    fi
+}
+
+has_count_arg() {
+    local arg
+    for arg in "$@"; do
+        if [ "$arg" = "--count" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # === FAST QUERY HOOK ===
-if [ "${1:-}" = "list" ] && [ "$#" -ge 2 ] && [ -x "./tools/task_fast_query_c11" ]; then
+if [ "${1:-}" = "list" ] && [ "$#" -ge 2 ] && [ -x "$TOOLS_DIR/task_fast_query_c11" ]; then
     _can_fast=1
     _shift_args=()
     shift
@@ -24,15 +44,14 @@ if [ "${1:-}" = "list" ] && [ "$#" -ge 2 ] && [ -x "./tools/task_fast_query_c11"
         esac
     done
     if [ "$_can_fast" -eq 1 ]; then
-        _tasks_file="${AGENT1_TASKS_FILE:-$HOME/.agent1_tasks.json}"
-        if [ ! -f "$_tasks_file" ]; then
-            if [ "${*_shift_args[*]}" = *"--count"* ]; then
+        if [ ! -f "$TASKS_FILE" ]; then
+            if has_count_arg "${_shift_args[@]}"; then
                 printf "0\n"
             fi
             exit 0
         fi
         _fq_rc=0
-        ./tools/task_fast_query_c11 "$_tasks_file" "${_shift_args[@]}" || _fq_rc=$?
+        "$TOOLS_DIR/task_fast_query_c11" "$TASKS_FILE" "${_shift_args[@]}" || _fq_rc=$?
         if [ "$_fq_rc" -eq 0 ]; then
             exit 0
         fi
@@ -41,30 +60,15 @@ if [ "${1:-}" = "list" ] && [ "$#" -ge 2 ] && [ -x "./tools/task_fast_query_c11"
 fi
 
 # === FAST INDEX HOOK ===
-if [ "${1:-}" = "list" ] && [ "${2:-}" = "--count" ] && [ "$#" -eq 2 ] && [ -x "./tools/task_index_c11" ]; then
-    _tasks_file="${AGENT1_TASKS_FILE:-$HOME/.agent1_tasks.json}"
+if [ "${1:-}" = "list" ] && [ "${2:-}" = "--count" ] && [ "$#" -eq 2 ] && [ -x "$TOOLS_DIR/task_index_c11" ]; then
     _cache_dir="${TMPDIR:-$HOME/.cache}/agent1_idx"
     mkdir -p "$_cache_dir" 2>/dev/null || true
-    _key=$(printf '%s' "$_tasks_file" | cksum | awk '{print $1}')
+    _key=$(printf '%s' "$TASKS_FILE" | cksum | awk '{print $1}')
     _idx_file="$_cache_dir/tasks_${_key}.idx"
-    if ./tools/task_index_c11 "$_tasks_file" "$_idx_file" --count 2>/dev/null; then
+    if "$TOOLS_DIR/task_index_c11" "$TASKS_FILE" "$_idx_file" --count 2>/dev/null; then
         exit 0
     fi
 fi
-
-
-
-
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TOOLS_DIR="$SCRIPT_DIR/tools"
-TASKS_FILE="${AGENT1_TASKS_FILE:-$SCRIPT_DIR/tasks.json}"
-
-ensure_tasks_file() {
-    if [ ! -f "$TASKS_FILE" ]; then
-        printf '[]\n' > "$TASKS_FILE"
-    fi
-}
 
 usage() {
     cat << 'USAGE'
@@ -79,7 +83,7 @@ usage() {
   toggle <شماره> [true|false] تغییر وضعیت انجام شدن تسک
   del <شماره>                حذف تسک بر اساس شماره
   clean                      حذف تمام تسک‌های انجام‌شده (done=true)
-  check                      اعتبارسنجی فایل tasks.json
+  check                      اعتبارسنجی فایل تسک‌ها
   test                       اجرای مجموعه تست یکپارچه C11
 USAGE
 }
@@ -133,7 +137,7 @@ case "$cmd" in
         "$TOOLS_DIR/task_validator_c11" "$TASKS_FILE"
         ;;
     test)
-        make all
+        make -C "$SCRIPT_DIR" all
         ;;
     ""|-h|--help)
         usage
