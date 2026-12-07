@@ -1,19 +1,33 @@
-# فایل‌های موقت، کش ایندکس و خروجی‌های تست
+# فایل‌های موقت، کش ایندکس، کش پایتون و خروجی‌های تست
 *.tmp
 *.bak
 *.cache
 *.idx
 *.log
+__pycache__/
+*.py[cod]
 /audit_out.txt
 /last_log.txt
 
+# باینری‌های کامپایل‌شده در tools (سورس‌های .c و Makefile حفظ می‌شوند)
+/tools/*_c11
+/tools/pi_*
+!/tools/*.c
+
 # فایل‌های داده‌ای محلی و تنظیمات محیطی در پوشه خانه
 /.agent1_tasks.json
+/.bash_history
 /.bashrc
+/.git-credentials
 /.gitconfig
 /.local/
+/.termux/
 
-# پروژه‌های مستقل یا پوشه‌های جانبی
+# فایل‌های رسانه‌ای، پشتیبان‌ها و پوشه‌های جانبی/مستقل
+*.mp4
+/agent_1/
+/agent_1_backups_*
+/storage/
 /C-game/
 
 # فایل‌های موقت اسکریپت‌سازی در ترمینال
@@ -23,3 +37,7 @@
 /reset_*.sh
 /cleanup_*.sh
 /inspect_*.sh
+/update_*.sh
+/debug_*.sh
+/fix_*.sh
+/complete_*.sh
