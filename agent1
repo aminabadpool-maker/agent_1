@@ -133,7 +133,7 @@ case "$cmd" in
         "$TOOLS_DIR/task_validator_c11" "$TASKS_FILE"
         ;;
     test)
-        "$TOOLS_DIR/build_and_test_c11.sh"
+        make all
         ;;
     ""|-h|--help)
         usage
