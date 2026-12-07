@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# === FAST INDEX HOOK ===
+if [ "${1:-}" = "list" ] && [ "${2:-}" = "--count" ] && [ "$#" -eq 2 ] && [ -x "./tools/task_index_c11" ]; then
+    _tasks_file="${AGENT1_TASKS_FILE:-$HOME/.agent1_tasks.json}"
+    _cache_dir="${TMPDIR:-$HOME/.cache}/agent1_idx"
+    mkdir -p "$_cache_dir" 2>/dev/null || true
+    _key=$(printf '%s' "$_tasks_file" | cksum | awk '{print $1}')
+    _idx_file="$_cache_dir/tasks_${_key}.idx"
+    if ./tools/task_index_c11 "$_tasks_file" "$_idx_file" --count 2>/dev/null; then
+        exit 0
+    fi
+fi
+
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS_DIR="$SCRIPT_DIR/tools"
 TASKS_FILE="${AGENT1_TASKS_FILE:-$SCRIPT_DIR/tasks.json}"
