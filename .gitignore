@@ -1,46 +1,25 @@
-# Build artifacts & binaries
-*.o
-*.a
-*.so
-*.dylib
-mini_blender
-mini_blender_pi
-
-# Temporary test directories & logs
-.tmp_*
-*.log
-checkpoint.state
-
-# Rendered frames & output videos (keep directory structure if needed)
-renders/*/*.ppm
-renders/*/*.mp4
-
-# Standalone stray binaries & raw PPM frames
-agent_1
-*.ppm
-renders/
-
-# Compiled binaries in tools/ (keep .c, .h, .sh, and subdirectories)
-tools/*
-!tools/*.c
-!tools/*.h
-!tools/*.sh
-!tools/*/
-stress_out/
-sculpt_out.obj
+# فایل‌های موقت، کش ایندکس و خروجی‌های تست
+*.tmp
 *.bak
-
-# Sensitive & local environment files
-.git-credentials
-.bash_history
-.termux/
-storage/
-__pycache__/
-agent_1_backups_*/
-*.mp4
+*.cache
+*.idx
 *.log
-tools/task_reader_c11
-tools/task_validator_c11
-tools/task_toggle_c11
-tools/task_add_c11
-tools/task_del_c11
+/audit_out.txt
+/last_log.txt
+
+# فایل‌های داده‌ای محلی و تنظیمات محیطی در پوشه خانه
+/.agent1_tasks.json
+/.bashrc
+/.gitconfig
+/.local/
+
+# پروژه‌های مستقل یا پوشه‌های جانبی
+/C-game/
+
+# فایل‌های موقت اسکریپت‌سازی در ترمینال
+/*_and_push*.sh
+/setup_*.sh
+/check_*.sh
+/reset_*.sh
+/cleanup_*.sh
+/inspect_*.sh
