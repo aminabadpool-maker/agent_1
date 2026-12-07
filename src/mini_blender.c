@@ -1595,6 +1595,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_help();
+            mb_free_buffers();
             return 0;
         } else if (strcmp(argv[i], "-i") == 0) {
             interactive = 1;
@@ -1609,31 +1610,29 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
             if (!parse_int_safe(argv[++i], &start_frame)) {
                 fprintf(stderr, "Error: invalid -f value\n");
-                return 1;
+                goto fail_cleanup;
             }
         } else if (strcmp(argv[i], "-W") == 0 && i + 1 < argc) {
             int req_w = 0;
             if (!parse_int_safe(argv[++i], &req_w) || !mb_alloc_buffers(req_w, g_ren_h)) {
                 fprintf(stderr, "Error: invalid -W value\n");
-                mb_free_buffers();
-                return 1;
+                goto fail_cleanup;
             }
-} else if (strcmp(argv[i], "-H") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "-H") == 0 && i + 1 < argc) {
             int req_h = 0;
             if (!parse_int_safe(argv[++i], &req_h) || !mb_alloc_buffers(g_ren_w, req_h)) {
                 fprintf(stderr, "Error: invalid -H value\n");
-                mb_free_buffers();
-                return 1;
+                goto fail_cleanup;
             }
-} else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
             if (!parse_int_safe(argv[++i], &count)) {
                 fprintf(stderr, "Error: invalid -n value\n");
-                return 1;
+                goto fail_cleanup;
             }
         } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
             if (!parse_int_safe(argv[++i], &total_cycle)) {
                 fprintf(stderr, "Error: invalid -c value\n");
-                return 1;
+                goto fail_cleanup;
             }
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out_dir = argv[++i];
@@ -1642,28 +1641,40 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-g") == 0 && i + 1 < argc) {
             if (!parse_vec3_csv(argv[++i], &grab_offset)) {
                 fprintf(stderr, "Error: invalid -g value, expected x,y,z\n");
-                return 1;
+                goto fail_cleanup;
             }
         } else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc) {
             if (!parse_vec3_csv(argv[++i], &rot_offset)) {
                 fprintf(stderr, "Error: invalid -r value, expected x,y,z\n");
-                return 1;
+                goto fail_cleanup;
             }
         } else if (strcmp(argv[i], "-z") == 0 && i + 1 < argc) {
             if (!parse_float_safe(argv[++i], &custom_fov)) {
                 fprintf(stderr, "Error: invalid -z value\n");
-                return 1;
+                goto fail_cleanup;
             }
         } else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             if (!parse_float_safe(argv[++i], &scene_scale)) {
                 fprintf(stderr, "Error: invalid -m value\n");
-                return 1;
+                goto fail_cleanup;
             }
         } else if (strcmp(argv[i], "-q") == 0) {
             quiet = 1;
         } else {
             fprintf(stderr, "Error: unknown or incomplete option '%s' (use -h)\n", argv[i]);
-            return 1;
+            goto fail_cleanup;
+        }
+    }
+
+    if (out_dir[0] == '\0' || strlen(out_dir) >= 4096 || has_control_chars(out_dir) || has_path_traversal(out_dir)) {
+        fprintf(stderr, "Error: unsafe or invalid output directory '%s'\n", out_dir);
+        goto fail_cleanup;
+    }
+
+    if (scene_path != NULL) {
+        if (scene_path[0] == '\0' || strlen(scene_path) >= 4096 || has_control_chars(scene_path) || has_path_traversal(scene_path)) {
+            fprintf(stderr, "Error: unsafe or invalid scene path '%s'\n", scene_path);
+            goto fail_cleanup;
         }
     }
 
@@ -1678,4 +1689,8 @@ int main(int argc, char **argv) {
         start_frame, count, total_cycle, out_dir, scene_path,
         grab_offset, rot_offset, custom_fov, scene_scale, quiet, preview, resume_mode
     );
+
+fail_cleanup:
+    mb_free_buffers();
+    return 1;
 }
