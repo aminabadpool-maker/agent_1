@@ -22,6 +22,7 @@ usage() {
                              نمایش، جستجو یا شمارش تسک‌ها
   toggle <شماره> [true|false] تغییر وضعیت انجام شدن تسک
   del <شماره>                حذف تسک بر اساس شماره
+  clean                      حذف تمام تسک‌های انجام‌شده (done=true)
   check                      اعتبارسنجی فایل tasks.json
   test                       اجرای مجموعه تست یکپارچه C11
 USAGE
@@ -64,6 +65,10 @@ case "$cmd" in
         [ "$#" -eq 1 ] || { usage; exit 1; }
         ensure_tasks_file
         "$TOOLS_DIR/task_del_c11" "$TASKS_FILE" "$1"
+        ;;
+    clean)
+        ensure_tasks_file
+        "$TOOLS_DIR/task_clean_c11" "$TASKS_FILE"
         ;;
     check)
         ensure_tasks_file
