@@ -10,6 +10,19 @@
  * با نرمال‌سازی حروف فارسی/عربی و حروف بزرگ/کوچک لاتین.
  */
 
+static int ensure_cap(char **buf, size_t *cap, size_t needed) {
+    if (needed <= *cap) return 1;
+    size_t next_cap = (*cap > 0) ? *cap : 256;
+    while (next_cap < needed) {
+        next_cap = next_cap + (next_cap >> 1) + 64;
+    }
+    char *tmp = realloc(*buf, next_cap);
+    if (!tmp) return 0;
+    *buf = tmp;
+    *cap = next_cap;
+    return 1;
+}
+
 static char *read_all(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
@@ -35,10 +48,11 @@ static char *read_all(const char *path, size_t *out_len) {
     return buf;
 }
 
-static char *normalize_text(const char *s) {
-    size_t len = strlen(s);
-    char *out = malloc(len * 2 + 4);
-    if (!out) return NULL;
+/* نرمال‌سازی متن با بافر قابل استفاده مجدد برای جلوگیری از تخصیص مکرر در حلقه */
+static int normalize_into_buf(const char *s, size_t len, char **out_buf, size_t *out_cap) {
+    size_t needed = len * 2 + 4;
+    if (!ensure_cap(out_buf, out_cap, needed)) return 0;
+    char *out = *out_buf;
     size_t o = 0;
 
     for (size_t i = 0; i < len; ) {
@@ -100,11 +114,63 @@ static char *normalize_text(const char *s) {
         i++;
     }
     out[o] = '\0';
-    return out;
+    return 1;
 }
 
-/* استخراج مقدار رشته‌ای یک کلید ساده داخل محدوده [start, end) */
-static void extract_str_field(const char *buf, size_t start, size_t end, const char *key, char *dst, size_t dst_sz) {
+static char *normalize_new(const char *s) {
+    size_t cap = 0;
+    char *buf = NULL;
+    if (!normalize_into_buf(s, strlen(s), &buf, &cap)) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+/* استخراج مقدار رشته‌ای یک کلید ساده داخل محدوده [start, end) در بافر پویا */
+static int extract_str_field_dyn(const char *buf, size_t start, size_t end,
+                                  const char *key, char **dst, size_t *dst_cap,
+                                  size_t *out_len) {
+    if (*dst && *dst_cap > 0) (*dst)[0] = '\0';
+    if (out_len) *out_len = 0;
+
+    size_t klen = strlen(key);
+    for (size_t i = start; i + klen + 2 < end; i++) {
+        if (buf[i] == '"' && strncmp(buf + i + 1, key, klen) == 0 && buf[i + 1 + klen] == '"') {
+            size_t p = i + 2 + klen;
+            while (p < end && isspace((unsigned char)buf[p])) p++;
+            if (p < end && buf[p] == ':') {
+                p++;
+                while (p < end && isspace((unsigned char)buf[p])) p++;
+                if (p < end && buf[p] == '"') {
+                    p++;
+                    size_t o = 0;
+                    if (!ensure_cap(dst, dst_cap, 64)) return 0;
+                    while (p < end && buf[p] != '"') {
+                        if (!ensure_cap(dst, dst_cap, o + 2)) return 0;
+                        if (buf[p] == '\\' && p + 1 < end) {
+                            p++;
+                            if (buf[p] == 'n') (*dst)[o++] = '\n';
+                            else if (buf[p] == 'r') (*dst)[o++] = '\r';
+                            else if (buf[p] == 't') (*dst)[o++] = '\t';
+                            else (*dst)[o++] = buf[p];
+                        } else {
+                            (*dst)[o++] = buf[p];
+                        }
+                        p++;
+                    }
+                    (*dst)[o] = '\0';
+                    if (out_len) *out_len = o;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void extract_str_field_fixed(const char *buf, size_t start, size_t end,
+                                    const char *key, char *dst, size_t dst_sz) {
     dst[0] = '\0';
     size_t klen = strlen(key);
     for (size_t i = start; i + klen + 2 < end; i++) {
@@ -224,8 +290,22 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    char *norm_q = search_q ? normalize_text(search_q) : NULL;
+    char *norm_q = search_q ? normalize_new(search_q) : NULL;
     size_t matches = 0;
+
+    size_t title_cap = 1024;
+    char *title = malloc(title_cap);
+    size_t norm_t_cap = 2048;
+    char *norm_t = (norm_q && norm_q[0] != '\0') ? malloc(norm_t_cap) : NULL;
+
+    if (!title || ((norm_q && norm_q[0] != '\0') && !norm_t)) {
+        free(title);
+        free(norm_t);
+        free(norm_q);
+        free(buf);
+        return 1;
+    }
+    title[0] = '\0';
 
     int in_str = 0;
     int depth = 0;
@@ -255,24 +335,36 @@ int main(int argc, char **argv) {
                 size_t obj_end = i + 1;
                 long id = 0;
                 int done = 0;
-                char title[1024];
                 char prio[64];
 
                 extract_int_field(buf, obj_start, obj_end, "id", &id);
                 extract_bool_field(buf, obj_start, obj_end, "done", &done);
-                extract_str_field(buf, obj_start, obj_end, "title", title, sizeof(title));
-                extract_str_field(buf, obj_start, obj_end, "priority", prio, sizeof(prio));
+                extract_str_field_fixed(buf, obj_start, obj_end, "priority", prio, sizeof(prio));
                 if (prio[0] == '\0') strcpy(prio, "normal");
 
                 if (filter_todo && done) continue;
                 if (filter_done && !done) continue;
                 if (prio_q && strcmp(prio, prio_q) != 0) continue;
 
-                if (norm_q && norm_q[0] != '\0') {
-                    char *norm_t = normalize_text(title);
-                    int found = (norm_t && strstr(norm_t, norm_q) != NULL);
+                size_t title_len = 0;
+                if (!extract_str_field_dyn(buf, obj_start, obj_end, "title",
+                                           &title, &title_cap, &title_len)) {
+                    free(title);
                     free(norm_t);
-                    if (!found) continue;
+                    free(norm_q);
+                    free(buf);
+                    return 1;
+                }
+
+                if (norm_q && norm_q[0] != '\0') {
+                    if (!normalize_into_buf(title, title_len, &norm_t, &norm_t_cap)) {
+                        free(title);
+                        free(norm_t);
+                        free(norm_q);
+                        free(buf);
+                        return 1;
+                    }
+                    if (strstr(norm_t, norm_q) == NULL) continue;
                 }
 
                 matches++;
@@ -287,6 +379,8 @@ int main(int argc, char **argv) {
         printf("%zu\n", matches);
     }
 
+    free(title);
+    free(norm_t);
     free(norm_q);
     free(buf);
     return 0;

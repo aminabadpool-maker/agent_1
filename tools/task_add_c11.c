@@ -3,6 +3,19 @@
 #include <string.h>
 #include <unistd.h>
 
+static int ensure_cap(char **buf, size_t *cap, size_t needed) {
+    if (needed <= *cap) return 1;
+    size_t next_cap = (*cap > 0) ? *cap : 256;
+    while (next_cap < needed) {
+        next_cap = next_cap + (next_cap >> 1) + 64;
+    }
+    char *tmp = realloc(*buf, next_cap);
+    if (!tmp) return 0;
+    *buf = tmp;
+    *cap = next_cap;
+    return 1;
+}
+
 static char *read_file_all(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
@@ -37,10 +50,10 @@ static char *read_file_all(const char *path, size_t *out_len) {
 
 static int write_file_atomic(const char *path, const char *data, size_t len) {
     size_t plen = strlen(path);
-    char *tmp_path = malloc(plen + 32);
+    char *tmp_path = malloc(plen + 48);
     if (!tmp_path) return 0;
 
-    snprintf(tmp_path, plen + 32, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
+    snprintf(tmp_path, plen + 48, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
 
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
@@ -49,7 +62,7 @@ static int write_file_atomic(const char *path, const char *data, size_t len) {
         return 0;
     }
 
-    size_t n = fwrite(data, 1, len, fp);
+    size_t n = (len > 0) ? fwrite(data, 1, len, fp) : 0;
     int flushed = (fflush(fp) == 0);
     int closed = (fclose(fp) == 0);
 
@@ -83,43 +96,42 @@ static void print_json_escaped(FILE *out, const char *s) {
     }
 }
 
-static char *escape_json_to_str(const char *s) {
-    size_t cap = strlen(s) * 2 + 1;
+static char *escape_json_to_str(const char *s, size_t *out_len) {
+    size_t slen = strlen(s);
+    size_t cap = slen + 32;
     char *out = malloc(cap);
     if (!out) return NULL;
     size_t pos = 0;
 
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char c = (unsigned char)s[i];
         const char *rep = NULL;
-        switch (*p) {
-            case '"':  rep = "\\\""; break;
-            case '\\': rep = "\\\\"; break;
-            case '\n': rep = "\\n";  break;
-            case '\r': rep = "\\r";  break;
-            case '\t': rep = "\\t";  break;
+        size_t rlen = 0;
+        switch (c) {
+            case '"':  rep = "\\\""; rlen = 2; break;
+            case '\\': rep = "\\\\"; rlen = 2; break;
+            case '\n': rep = "\\n";  rlen = 2; break;
+            case '\r': rep = "\\r";  rlen = 2; break;
+            case '\t': rep = "\\t";  rlen = 2; break;
             default:   break;
         }
         if (rep) {
-            size_t rlen = strlen(rep);
-            if (pos + rlen + 1 > cap) {
-                cap = (pos + rlen + 1) * 2;
-                char *tmp = realloc(out, cap);
-                if (!tmp) { free(out); return NULL; }
-                out = tmp;
+            if (!ensure_cap(&out, &cap, pos + rlen + 1)) {
+                free(out);
+                return NULL;
             }
             memcpy(out + pos, rep, rlen);
             pos += rlen;
         } else {
-            if (pos + 2 > cap) {
-                cap *= 2;
-                char *tmp = realloc(out, cap);
-                if (!tmp) { free(out); return NULL; }
-                out = tmp;
+            if (!ensure_cap(&out, &cap, pos + 2)) {
+                free(out);
+                return NULL;
             }
-            out[pos++] = (char)*p;
+            out[pos++] = (char)c;
         }
     }
     out[pos] = '\0';
+    if (out_len) *out_len = pos;
     return out;
 }
 
@@ -138,7 +150,8 @@ static int valid_priority(const char *p) {
     return p && (strcmp(p, "low") == 0 || strcmp(p, "normal") == 0 || strcmp(p, "high") == 0);
 }
 
-static int append_tasks_to_json(const char *path, char **titles, const int *dones, char *const *priorities, size_t count) {
+static int append_tasks_to_json(const char *path, char **titles, const int *dones,
+                                char *const *priorities, size_t count) {
     if (count == 0) return 1;
 
     size_t len = 0;
@@ -168,6 +181,7 @@ static int append_tasks_to_json(const char *path, char **titles, const int *done
     }
 
     size_t prefix_len = (size_t)(last_bracket - json);
+    size_t suffix_len = strlen(last_bracket);
     const char *scan = last_bracket;
     int has_existing_item = 0;
     while (scan > json) {
@@ -177,70 +191,71 @@ static int append_tasks_to_json(const char *path, char **titles, const int *done
         break;
     }
 
-    size_t added_cap = 256;
-    size_t added_len = 0;
-    char *added_buf = malloc(added_cap);
-    if (!added_buf) {
-        free(json);
-        return 0;
-    }
-    added_buf[0] = '\0';
-
-    for (size_t i = 0; i < count; i++) {
-        char *esc = escape_json_to_str(titles[i]);
-        if (!esc) {
-            free(added_buf);
-            free(json);
-            return 0;
-        }
-        const char *sep = (has_existing_item || i > 0) ? ",\n" : "\n";
-        const char *done_str = dones[i] ? "true" : "false";
-        const char *prio = (priorities && priorities[i] && priorities[i][0] != '\0') ? priorities[i] : NULL;
-
-        size_t need = strlen(sep) + strlen(esc) + strlen(done_str) + (prio ? strlen(prio) + 64 : 48);
-        if (added_len + need + 1 > added_cap) {
-            while (added_len + need + 1 > added_cap) added_cap *= 2;
-            char *tmp = realloc(added_buf, added_cap);
-            if (!tmp) {
-                free(esc);
-                free(added_buf);
-                free(json);
-                return 0;
-            }
-            added_buf = tmp;
-        }
-
-        int w = 0;
-        if (prio) {
-            w = snprintf(added_buf + added_len, added_cap - added_len,
-                         "%s  {\"title\": \"%s\", \"done\": %s, \"priority\": \"%s\"}",
-                         sep, esc, done_str, prio);
-        } else {
-            w = snprintf(added_buf + added_len, added_cap - added_len,
-                         "%s  {\"title\": \"%s\", \"done\": %s}",
-                         sep, esc, done_str);
-        }
-        if (w > 0) added_len += (size_t)w;
-        free(esc);
-    }
-
-    size_t suffix_len = strlen(last_bracket);
-    size_t final_len = prefix_len + added_len + suffix_len;
-    char *out = malloc(final_len + 1);
+    size_t cap = prefix_len + suffix_len + count * 96 + 256;
+    char *out = malloc(cap);
     if (!out) {
-        free(added_buf);
         free(json);
         return 0;
     }
 
     memcpy(out, json, prefix_len);
-    memcpy(out + prefix_len, added_buf, added_len);
-    memcpy(out + prefix_len + added_len, last_bracket, suffix_len + 1);
+    size_t pos = prefix_len;
+    out[pos] = '\0';
 
-    int ok = write_file_atomic(path, out, final_len);
+    for (size_t i = 0; i < count; i++) {
+        size_t esc_len = 0;
+        char *esc = escape_json_to_str(titles[i], &esc_len);
+        if (!esc) {
+            free(out);
+            free(json);
+            return 0;
+        }
 
+        const char *sep = (has_existing_item || i > 0) ? ",\n" : "\n";
+        size_t sep_len = strlen(sep);
+        const char *done_str = dones[i] ? "true" : "false";
+        size_t done_len = dones[i] ? 4 : 5;
+        const char *prio = (priorities && priorities[i] && priorities[i][0] != '\0') ? priorities[i] : NULL;
+        size_t prio_len = prio ? strlen(prio) : 0;
+
+        const char *lead = "  {\"title\": \"";
+        size_t lead_len = 13;
+        const char *mid = "\", \"done\": ";
+        size_t mid_len = 11;
+        const char *p_lead = ", \"priority\": \"";
+        size_t p_lead_len = 15;
+
+        size_t need = pos + sep_len + lead_len + esc_len + mid_len + done_len +
+                      (prio ? (p_lead_len + prio_len + 2) : 2) + suffix_len + 8;
+
+        if (!ensure_cap(&out, &cap, need)) {
+            free(esc);
+            free(out);
+            free(json);
+            return 0;
+        }
+
+        memcpy(out + pos, sep, sep_len); pos += sep_len;
+        memcpy(out + pos, lead, lead_len); pos += lead_len;
+        memcpy(out + pos, esc, esc_len); pos += esc_len;
+        memcpy(out + pos, mid, mid_len); pos += mid_len;
+        memcpy(out + pos, done_str, done_len); pos += done_len;
+        if (prio) {
+            memcpy(out + pos, p_lead, p_lead_len); pos += p_lead_len;
+            memcpy(out + pos, prio, prio_len); pos += prio_len;
+            out[pos++] = '"';
+        }
+        out[pos++] = '}';
+        out[pos] = '\0';
+
+        free(esc);
+    }
+
+    memcpy(out + pos, last_bracket, suffix_len + 1);
+    pos += suffix_len;
+
+    int ok = write_file_atomic(path, out, pos);
     free(out);
-    free(added_buf);
     free(json);
     return ok;
 }
@@ -248,7 +263,7 @@ static int append_tasks_to_json(const char *path, char **titles, const int *done
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "--batch") == 0) {
         const char *path = argv[2];
-        size_t cap = 64, n = 0;
+        size_t cap = 128, n = 0;
         char **titles = malloc(cap * sizeof(char *));
         int *dones = malloc(cap * sizeof(int));
         char **prios = malloc(cap * sizeof(char *));
@@ -300,16 +315,17 @@ int main(int argc, char **argv) {
             }
 
             if (n == cap) {
-                cap *= 2;
-                char **t_tmp = realloc(titles, cap * sizeof(char *));
-                int *d_tmp = realloc(dones, cap * sizeof(int));
-                char **p_tmp = realloc(prios, cap * sizeof(char *));
+                size_t next_cap = cap + (cap >> 1) + 64;
+                char **t_tmp = realloc(titles, next_cap * sizeof(char *));
+                int *d_tmp = realloc(dones, next_cap * sizeof(int));
+                char **p_tmp = realloc(prios, next_cap * sizeof(char *));
                 if (!t_tmp || !d_tmp || !p_tmp) {
                     for (size_t j = 0; j < n; j++) { free(titles[j]); free(prios[j]); }
                     free(titles); free(dones); free(prios); free(line);
                     return 1;
                 }
                 titles = t_tmp; dones = d_tmp; prios = p_tmp;
+                cap = next_cap;
             }
 
             titles[n] = strdup(cur_ptr);
