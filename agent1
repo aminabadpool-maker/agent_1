@@ -1,6 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# === FAST QUERY HOOK ===
+if [ "${1:-}" = "list" ] && [ "$#" -ge 2 ] && [ -x "./tools/task_fast_query_c11" ]; then
+    _can_fast=1
+    _shift_args=()
+    shift
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --search|--priority)
+                if [ "$#" -lt 2 ]; then _can_fast=0; break; fi
+                _shift_args+=("$1" "$2")
+                shift 2
+                ;;
+            --todo|--done|--count)
+                _shift_args+=("$1")
+                shift
+                ;;
+            *)
+                _can_fast=0
+                break
+                ;;
+        esac
+    done
+    if [ "$_can_fast" -eq 1 ]; then
+        _tasks_file="${AGENT1_TASKS_FILE:-$HOME/.agent1_tasks.json}"
+        if [ ! -f "$_tasks_file" ]; then
+            if [ "${*_shift_args[*]}" = *"--count"* ]; then
+                printf "0\n"
+            fi
+            exit 0
+        fi
+        _fq_rc=0
+        ./tools/task_fast_query_c11 "$_tasks_file" "${_shift_args[@]}" || _fq_rc=$?
+        if [ "$_fq_rc" -eq 0 ]; then
+            exit 0
+        fi
+        exit "$_fq_rc"
+    fi
+fi
+
 # === FAST INDEX HOOK ===
 if [ "${1:-}" = "list" ] && [ "${2:-}" = "--count" ] && [ "$#" -eq 2 ] && [ -x "./tools/task_index_c11" ]; then
     _tasks_file="${AGENT1_TASKS_FILE:-$HOME/.agent1_tasks.json}"
@@ -12,6 +51,9 @@ if [ "${1:-}" = "list" ] && [ "${2:-}" = "--count" ] && [ "$#" -eq 2 ] && [ -x "
         exit 0
     fi
 fi
+
+
+
 
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

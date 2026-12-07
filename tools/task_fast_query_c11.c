@@ -214,6 +214,16 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    size_t i_trim = 0;
+    while (i_trim < len && (buf[i_trim] == ' ' || buf[i_trim] == '\n' || buf[i_trim] == '\r' || buf[i_trim] == '\t')) {
+        i_trim++;
+    }
+    if (i_trim == len || (buf[i_trim] != '[' && buf[i_trim] != '{')) {
+        fprintf(stderr, "خطا: ساختار فایل JSON نامعتبر یا خالی است.\n");
+        free(buf);
+        return 1;
+    }
+
     char *norm_q = search_q ? normalize_text(search_q) : NULL;
     size_t matches = 0;
 
