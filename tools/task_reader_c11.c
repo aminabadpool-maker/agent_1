@@ -55,28 +55,59 @@ static const char *find_matching_quote(const char *p) {
     return NULL;
 }
 
-static int str_contains_query(const char *haystack, const char *needle, int ignore_case) {
-    if (!needle || needle[0] == '\0') return 1;
-    if (!ignore_case) {
-        return strstr(haystack, needle) != NULL;
-    }
+static char *normalize_search_text(const char *s, int ignore_case) {
+    size_t len = strlen(s);
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
 
-    size_t n_len = strlen(needle);
-    for (const char *h = haystack; *h != '\0'; h++) {
-        size_t i = 0;
-        while (i < n_len && h[i] != '\0') {
-            unsigned char ch = (unsigned char)h[i];
-            unsigned char cn = (unsigned char)needle[i];
-            if (ch < 128 && cn < 128) {
-                if (tolower(ch) != tolower(cn)) break;
-            } else {
-                if (ch != cn) break;
-            }
-            i++;
+    size_t i = 0, o = 0;
+    while (i < len) {
+        unsigned char c0 = (unsigned char)s[i];
+        /* ي عربی (0xD9 0x8A) -> ی فارسی (0xDB 0x8C) */
+        if (c0 == 0xD9 && i + 1 < len && (unsigned char)s[i + 1] == 0x8A) {
+            out[o++] = (char)0xDB;
+            out[o++] = (char)0x8C;
+            i += 2;
+            continue;
         }
-        if (i == n_len) return 1;
+        /* ك عربی (0xD9 0x83) -> ک فارسی (0xDA 0xA9) */
+        if (c0 == 0xD9 && i + 1 < len && (unsigned char)s[i + 1] == 0x83) {
+            out[o++] = (char)0xDA;
+            out[o++] = (char)0xA9;
+            i += 2;
+            continue;
+        }
+        /* ة عربی (0xD8 0xA9) -> ه (0xD9 0x87) */
+        if (c0 == 0xD8 && i + 1 < len && (unsigned char)s[i + 1] == 0xA9) {
+            out[o++] = (char)0xD9;
+            out[o++] = (char)0x87;
+            i += 2;
+            continue;
+        }
+        char ch = (char)c0;
+        if (ignore_case && ch >= 'A' && ch <= 'Z') {
+            ch = (char)(ch - 'A' + 'a');
+        }
+        out[o++] = ch;
+        i++;
     }
-    return 0;
+    out[o] = '\0';
+    return out;
+}
+
+static int str_contains_query_norm(const char *haystack, const char *needle, int ignore_case) {
+    if (!needle || needle[0] == '\0') return 1;
+    char *h_norm = normalize_search_text(haystack, ignore_case);
+    char *n_norm = normalize_search_text(needle, ignore_case);
+    if (!h_norm || !n_norm) {
+        free(h_norm);
+        free(n_norm);
+        return 0;
+    }
+    int found = (strstr(h_norm, n_norm) != NULL);
+    free(h_norm);
+    free(n_norm);
+    return found;
 }
 
 static void extract_optional_priority(const char *obj_start, const char *obj_end, char *prio_out, size_t prio_cap) {
@@ -299,7 +330,7 @@ int main(int argc, char **argv) {
                            (filter_mode == 1 && done) ||
                            (filter_mode == 2 && !done);
         int match_search = (search_query == NULL) ||
-                           str_contains_query(title, search_query, ignore_case);
+                           str_contains_query_norm(title, search_query, ignore_case);
         int match_priority = (priority_filter == NULL) ||
                              (strcmp(prio, priority_filter) == 0);
 
