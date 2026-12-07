@@ -3,6 +3,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int ensure_cap(char **buf, size_t *cap, size_t needed) {
+    if (needed <= *cap) return 1;
+    size_t next_cap = (*cap > 0) ? *cap : 256;
+    while (next_cap < needed) {
+        next_cap = next_cap + (next_cap >> 1) + 64;
+    }
+    char *tmp = realloc(*buf, next_cap);
+    if (!tmp) return 0;
+    *buf = tmp;
+    *cap = next_cap;
+    return 1;
+}
+
 static char *read_file_all(const char *path) {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
@@ -41,13 +54,18 @@ static const char *skip_ws(const char *p) {
     return p;
 }
 
-static const char *find_matching_quote(const char *p) {
+static int has_odd_backslashes(const char *start, const char *pos) {
+    int count = 0;
+    while (pos > start && *(pos - 1) == '\\') {
+        count++;
+        pos--;
+    }
+    return (count % 2) != 0;
+}
+
+static const char *find_matching_quote(const char *start, const char *p) {
     while (*p != '\0') {
-        if (*p == '\\' && *(p + 1) != '\0') {
-            p += 2;
-            continue;
-        }
-        if (*p == '"') {
+        if (*p == '"' && !has_odd_backslashes(start, p)) {
             return p;
         }
         p++;
@@ -55,10 +73,10 @@ static const char *find_matching_quote(const char *p) {
     return NULL;
 }
 
-static char *normalize_search_text(const char *s, int ignore_case) {
+static int normalize_into_buf(const char *s, int ignore_case, char **out_buf, size_t *out_cap) {
     size_t len = strlen(s);
-    char *out = malloc(len + 1);
-    if (!out) return NULL;
+    if (!ensure_cap(out_buf, out_cap, len * 2 + 4)) return 0;
+    char *out = *out_buf;
 
     size_t i = 0, o = 0;
     while (i < len) {
@@ -101,7 +119,6 @@ static char *normalize_search_text(const char *s, int ignore_case) {
                 continue;
             }
         }
-
         /* ة عربی (0xD8 0xA9) -> ه (0xD9 0x87) */
         if (c0 == 0xD8 && i + 1 < len && (unsigned char)s[i + 1] == 0xA9) {
             out[o++] = (char)0xD9;
@@ -117,40 +134,39 @@ static char *normalize_search_text(const char *s, int ignore_case) {
         i++;
     }
     out[o] = '\0';
-    return out;
+    return 1;
 }
 
-static int str_contains_query_norm(const char *haystack, const char *needle, int ignore_case) {
-    if (!needle || needle[0] == '\0') return 1;
-    char *h_norm = normalize_search_text(haystack, ignore_case);
-    char *n_norm = normalize_search_text(needle, ignore_case);
-    if (!h_norm || !n_norm) {
-        free(h_norm);
-        free(n_norm);
-        return 0;
+static char *normalize_new(const char *s, int ignore_case) {
+    size_t cap = 0;
+    char *buf = NULL;
+    if (!normalize_into_buf(s, ignore_case, &buf, &cap)) {
+        free(buf);
+        return NULL;
     }
-    int found = (strstr(h_norm, n_norm) != NULL);
-    free(h_norm);
-    free(n_norm);
-    return found;
+    return buf;
 }
 
 static void extract_optional_priority(const char *obj_start, const char *obj_end, char *prio_out, size_t prio_cap) {
     prio_out[0] = '\0';
     int in_str = 0;
     for (const char *p = obj_start; p < obj_end; p++) {
-        if (*p == '\\' && in_str && p + 1 < obj_end) {
-            p++;
+        if (in_str) {
+            if (*p == '"' && !has_odd_backslashes(obj_start, p)) {
+                in_str = 0;
+            }
             continue;
         }
-        if (!in_str && (size_t)(obj_end - p) >= 10 && strncmp(p, "\"priority\"", 10) == 0) {
+        if ((size_t)(obj_end - p) >= 10 && strncmp(p, "\"priority\"", 10) == 0) {
             const char *q = skip_ws(p + 10);
             if (q < obj_end && *q == ':') {
                 q = skip_ws(q + 1);
                 if (q < obj_end && *q == '"') {
                     q++;
                     const char *v_end = q;
-                    while (v_end < obj_end && *v_end != '"') v_end++;
+                    while (v_end < obj_end && !(*v_end == '"' && !has_odd_backslashes(q, v_end))) {
+                        v_end++;
+                    }
                     size_t vlen = (size_t)(v_end - q);
                     if (vlen >= prio_cap) vlen = prio_cap - 1;
                     memcpy(prio_out, q, vlen);
@@ -160,15 +176,16 @@ static void extract_optional_priority(const char *obj_start, const char *obj_end
             }
         }
         if (*p == '"') {
-            in_str = !in_str;
+            in_str = 1;
         }
     }
 }
 
-static int parse_title_and_done(const char *obj_start, const char *obj_end, char *title_out, size_t title_cap, int *done_out) {
+static int parse_title_and_done(const char *obj_start, const char *obj_end,
+                                 char **title_out, size_t *title_cap, int *done_out) {
     int has_title = 0;
     int has_done = 0;
-    title_out[0] = '\0';
+    if (*title_out && *title_cap > 0) (*title_out)[0] = '\0';
     *done_out = 0;
 
     const char *p = obj_start + 1;
@@ -179,7 +196,7 @@ static int parse_title_and_done(const char *obj_start, const char *obj_end, char
         if (*p != '"') { p++; continue; }
 
         const char *key_start = p + 1;
-        const char *key_end = find_matching_quote(key_start);
+        const char *key_end = find_matching_quote(key_start, key_start);
         if (!key_end || key_end >= obj_end) break;
 
         size_t key_len = (size_t)(key_end - key_start);
@@ -194,23 +211,25 @@ static int parse_title_and_done(const char *obj_start, const char *obj_end, char
 
         if (strcmp(key, "title") == 0 && *p == '"') {
             const char *val_start = p + 1;
-            const char *val_end = find_matching_quote(val_start);
+            const char *val_end = find_matching_quote(val_start, val_start);
             if (val_end && val_end <= obj_end) {
+                size_t raw_len = (size_t)(val_end - val_start);
+                if (!ensure_cap(title_out, title_cap, raw_len + 4)) return -1;
                 size_t out_pos = 0;
                 const char *s = val_start;
-                while (s < val_end && out_pos + 1 < title_cap) {
+                while (s < val_end) {
                     if (*s == '\\' && s + 1 < val_end) {
                         s++;
-                        if (*s == 'n') title_out[out_pos++] = '\n';
-                        else if (*s == 't') title_out[out_pos++] = '\t';
-                        else if (*s == 'r') title_out[out_pos++] = '\r';
-                        else title_out[out_pos++] = *s;
+                        if (*s == 'n') (*title_out)[out_pos++] = '\n';
+                        else if (*s == 't') (*title_out)[out_pos++] = '\t';
+                        else if (*s == 'r') (*title_out)[out_pos++] = '\r';
+                        else (*title_out)[out_pos++] = *s;
                         s++;
                     } else {
-                        title_out[out_pos++] = *s++;
+                        (*title_out)[out_pos++] = *s++;
                     }
                 }
-                title_out[out_pos] = '\0';
+                (*title_out)[out_pos] = '\0';
                 has_title = 1;
                 p = val_end + 1;
             } else {
@@ -230,7 +249,7 @@ static int parse_title_and_done(const char *obj_start, const char *obj_end, char
             }
         } else {
             if (*p == '"') {
-                const char *skip_end = find_matching_quote(p + 1);
+                const char *skip_end = find_matching_quote(p + 1, p + 1);
                 p = skip_end ? skip_end + 1 : p + 1;
             } else {
                 p++;
@@ -294,6 +313,23 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    char *needle_norm = search_query ? normalize_new(search_query, ignore_case) : NULL;
+    int has_needle = (needle_norm != NULL && needle_norm[0] != '\0');
+
+    size_t title_cap = 1024;
+    char *title = malloc(title_cap);
+    size_t h_norm_cap = 2048;
+    char *h_norm = has_needle ? malloc(h_norm_cap) : NULL;
+
+    if (!title || (has_needle && !h_norm)) {
+        free(title);
+        free(h_norm);
+        free(needle_norm);
+        free(json);
+        return 1;
+    }
+    title[0] = '\0';
+
     int total_all = 0;
     int done_all = 0;
     int shown_count = 0;
@@ -306,7 +342,7 @@ int main(int argc, char **argv) {
         if (*cur == ',') { cur++; continue; }
         if (*cur != '{') {
             fprintf(stderr, "خطا: آیتم نامعتبر در آرایه JSON.\n");
-            free(json);
+            free(title); free(h_norm); free(needle_norm); free(json);
             return 1;
         }
 
@@ -315,11 +351,7 @@ int main(int argc, char **argv) {
         int in_str = 0;
         const char *s = obj_start;
         while (*s != '\0') {
-            if (*s == '\\' && in_str && *(s + 1) != '\0') {
-                s += 2;
-                continue;
-            }
-            if (*s == '"') {
+            if (*s == '"' && !has_odd_backslashes(obj_start, s)) {
                 in_str = !in_str;
             } else if (!in_str) {
                 if (*s == '{') depth++;
@@ -333,16 +365,16 @@ int main(int argc, char **argv) {
 
         if (*s != '}' || depth != 0) {
             fprintf(stderr, "خطا: آبجکت JSON بسته نشده است.\n");
-            free(json);
+            free(title); free(h_norm); free(needle_norm); free(json);
             return 1;
         }
 
-        char title[1024];
         char prio[32];
         int done = 0;
-        if (!parse_title_and_done(obj_start, s, title, sizeof(title), &done)) {
+        int parsed = parse_title_and_done(obj_start, s, &title, &title_cap, &done);
+        if (parsed <= 0) {
             fprintf(stderr, "خطا: تسک فاقد title یا done معتبر است.\n");
-            free(json);
+            free(title); free(h_norm); free(needle_norm); free(json);
             return 1;
         }
 
@@ -354,8 +386,14 @@ int main(int argc, char **argv) {
         int match_filter = (filter_mode == 0) ||
                            (filter_mode == 1 && done) ||
                            (filter_mode == 2 && !done);
-        int match_search = (search_query == NULL) ||
-                           str_contains_query_norm(title, search_query, ignore_case);
+        int match_search = 1;
+        if (has_needle) {
+            if (!normalize_into_buf(title, ignore_case, &h_norm, &h_norm_cap)) {
+                free(title); free(h_norm); free(needle_norm); free(json);
+                return 1;
+            }
+            match_search = (strstr(h_norm, needle_norm) != NULL);
+        }
         int match_priority = (priority_filter == NULL) ||
                              (strcmp(prio, priority_filter) == 0);
 
@@ -391,6 +429,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    free(title);
+    free(h_norm);
+    free(needle_norm);
     free(json);
     return 0;
 }

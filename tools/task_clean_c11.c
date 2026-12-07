@@ -1,8 +1,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-static char *read_file_all(const char *path) {
+static int ensure_cap(char **buf, size_t *cap, size_t needed) {
+    if (needed <= *cap) return 1;
+    size_t next_cap = (*cap > 0) ? *cap : 256;
+    while (next_cap < needed) {
+        next_cap = next_cap + (next_cap >> 1) + 64;
+    }
+    char *tmp = realloc(*buf, next_cap);
+    if (!tmp) return 0;
+    *buf = tmp;
+    *cap = next_cap;
+    return 1;
+}
+
+static char *read_file_all(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
         perror("fopen");
@@ -30,17 +44,21 @@ static char *read_file_all(const char *path) {
     size_t n = fread(buf, 1, (size_t)sz, fp);
     buf[n] = '\0';
     fclose(fp);
+    if (out_len) *out_len = n;
     return buf;
 }
 
-#include <unistd.h>
-
 static int write_file_atomic(const char *path, const char *data, size_t len) {
     size_t plen = strlen(path);
-    char *tmp_path = malloc(plen + 32);
+    size_t tcap = plen + 64;
+    char *tmp_path = malloc(tcap);
     if (!tmp_path) return 0;
 
-    snprintf(tmp_path, plen + 32, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
+    int wlen = snprintf(tmp_path, tcap, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
+    if (wlen <= 0 || (size_t)wlen >= tcap) {
+        free(tmp_path);
+        return 0;
+    }
 
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
@@ -49,7 +67,7 @@ static int write_file_atomic(const char *path, const char *data, size_t len) {
         return 0;
     }
 
-    size_t n = fwrite(data, 1, len, fp);
+    size_t n = (len > 0) ? fwrite(data, 1, len, fp) : 0;
     int flushed = (fflush(fp) == 0);
     int closed = (fclose(fp) == 0);
 
@@ -77,15 +95,26 @@ static const char *skip_ws(const char *p) {
     return p;
 }
 
+static int has_odd_backslashes(const char *start, const char *pos) {
+    int count = 0;
+    while (pos > start && *(pos - 1) == '\\') {
+        count++;
+        pos--;
+    }
+    return (count % 2) != 0;
+}
+
 static int task_is_done(const char *obj_start, const char *obj_end, int *found_done) {
     *found_done = 0;
     int in_str = 0;
     for (const char *p = obj_start; p < obj_end; p++) {
-        if (*p == '\\' && in_str && p + 1 < obj_end) {
-            p++;
+        if (in_str) {
+            if (*p == '"' && !has_odd_backslashes(obj_start, p)) {
+                in_str = 0;
+            }
             continue;
         }
-        if (!in_str && (size_t)(obj_end - p) >= 6 && strncmp(p, "\"done\"", 6) == 0) {
+        if ((size_t)(obj_end - p) >= 6 && strncmp(p, "\"done\"", 6) == 0) {
             const char *q = skip_ws(p + 6);
             if (q < obj_end && *q == ':') {
                 q = skip_ws(q + 1);
@@ -102,7 +131,7 @@ static int task_is_done(const char *obj_start, const char *obj_end, int *found_d
             continue;
         }
         if (*p == '"') {
-            in_str = !in_str;
+            in_str = 1;
         }
     }
     return 0;
@@ -115,7 +144,8 @@ int main(int argc, char **argv) {
     }
 
     const char *path = argv[1];
-    char *json = read_file_all(path);
+    size_t json_len = 0;
+    char *json = read_file_all(path, &json_len);
     if (!json) return 1;
 
     const char *arr_start = skip_ws(json);
@@ -125,7 +155,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    size_t cap = strlen(json) + 64;
+    size_t cap = json_len + 128;
     char *out = malloc(cap);
     if (!out) {
         free(json);
@@ -156,11 +186,7 @@ int main(int argc, char **argv) {
         int in_str = 0;
         const char *s = obj_start;
         while (*s != '\0') {
-            if (*s == '\\' && in_str && *(s + 1) != '\0') {
-                s += 2;
-                continue;
-            }
-            if (*s == '"') {
+            if (*s == '"' && !has_odd_backslashes(obj_start, s)) {
                 in_str = !in_str;
             } else if (!in_str) {
                 if (*s == '{') depth++;
@@ -194,25 +220,27 @@ int main(int argc, char **argv) {
         } else {
             size_t obj_len = (size_t)(obj_end - obj_start);
             const char *sep = (kept_count > 0) ? ",\n  " : "\n  ";
-            size_t need = strlen(sep) + obj_len + 4;
-            if (pos + need + 1 > cap) {
-                cap = (pos + need + 1) * 2;
-                char *tmp = realloc(out, cap);
-                if (!tmp) {
-                    free(out);
-                    free(json);
-                    return 1;
-                }
-                out = tmp;
+            size_t sep_len = (kept_count > 0) ? 4 : 3;
+            if (!ensure_cap(&out, &cap, pos + sep_len + obj_len + 6)) {
+                free(out);
+                free(json);
+                return 1;
             }
-            memcpy(out + pos, sep, strlen(sep));
-            pos += strlen(sep);
+            memcpy(out + pos, sep, sep_len);
+            pos += sep_len;
             memcpy(out + pos, obj_start, obj_len);
             pos += obj_len;
+            out[pos] = '\0';
             kept_count++;
         }
 
         cur = obj_end;
+    }
+
+    if (!ensure_cap(&out, &cap, pos + 4)) {
+        free(out);
+        free(json);
+        return 1;
     }
 
     if (kept_count > 0) {
