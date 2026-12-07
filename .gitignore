@@ -42,3 +42,4 @@ agent_1_backups_*/
 tools/task_reader_c11
 tools/task_validator_c11
 tools/task_toggle_c11
+tools/task_add_c11
