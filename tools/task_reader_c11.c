@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,30 @@ static const char *find_matching_quote(const char *p) {
         p++;
     }
     return NULL;
+}
+
+static int str_contains_query(const char *haystack, const char *needle, int ignore_case) {
+    if (!needle || needle[0] == '\0') return 1;
+    if (!ignore_case) {
+        return strstr(haystack, needle) != NULL;
+    }
+
+    size_t n_len = strlen(needle);
+    for (const char *h = haystack; *h != '\0'; h++) {
+        size_t i = 0;
+        while (i < n_len && h[i] != '\0') {
+            unsigned char ch = (unsigned char)h[i];
+            unsigned char cn = (unsigned char)needle[i];
+            if (ch < 128 && cn < 128) {
+                if (tolower(ch) != tolower(cn)) break;
+            } else {
+                if (ch != cn) break;
+            }
+            i++;
+        }
+        if (i == n_len) return 1;
+    }
+    return 0;
 }
 
 static int parse_title_and_done(const char *obj_start, const char *obj_end, char *title_out, size_t title_cap, int *done_out) {
@@ -133,6 +158,7 @@ static int parse_title_and_done(const char *obj_start, const char *obj_end, char
 int main(int argc, char **argv) {
     int filter_mode = 0; /* 0 = همه، 1 = انجام‌شده، 2 = باقیمانده */
     int count_only = 0;
+    int ignore_case = 0;
     const char *search_query = NULL;
     const char *path = NULL;
 
@@ -144,6 +170,8 @@ int main(int argc, char **argv) {
             filter_mode = 2;
         } else if (strcmp(arg, "--count") == 0) {
             count_only = 1;
+        } else if (strcmp(arg, "--ignore-case") == 0 || strcmp(arg, "-i") == 0) {
+            ignore_case = 1;
         } else if (strcmp(arg, "--search") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "خطا: مقدار --search مشخص نشده است.\n");
@@ -159,7 +187,7 @@ int main(int argc, char **argv) {
     }
 
     if (!path) {
-        fprintf(stderr, "استفاده: %s [--done|--todo|--count] [--search <متن>] <مسیر_json>\n", argv[0]);
+        fprintf(stderr, "استفاده: %s [--done|--todo|--count] [--search <متن>] [--ignore-case|-i] <مسیر_json>\n", argv[0]);
         return 1;
     }
 
@@ -232,7 +260,7 @@ int main(int argc, char **argv) {
                            (filter_mode == 1 && done) ||
                            (filter_mode == 2 && !done);
         int match_search = (search_query == NULL) ||
-                           (strstr(title, search_query) != NULL);
+                           str_contains_query(title, search_query, ignore_case);
 
         if (match_filter && match_search) {
             shown_count++;
@@ -244,13 +272,22 @@ int main(int argc, char **argv) {
         cur = s + 1;
     }
 
+    int todo_all = total_all - done_all;
+    int pct = (total_all > 0) ? ((done_all * 100) / total_all) : 0;
+
     if (count_only) {
         if (filter_mode == 1) printf("%d\n", done_all);
-        else if (filter_mode == 2) printf("%d\n", total_all - done_all);
+        else if (filter_mode == 2) printf("%d\n", todo_all);
+        else if (search_query != NULL) printf("%d\n", shown_count);
         else printf("%d\n", total_all);
     } else {
-        printf("نمایش‌داده‌شده: %d | خلاصه کل: %d/%d تسک انجام شده.\n",
-               shown_count, done_all, total_all);
+        if (search_query != NULL) {
+            printf("جستجو: \"%s\" | یافته‌شده: %d | کل تسک‌ها: %d (انجام‌شده: %d، باقیمانده: %d، پیشرفت: %d%%)\n",
+                   search_query, shown_count, total_all, done_all, todo_all, pct);
+        } else {
+            printf("نمایش‌داده‌شده: %d | انجام‌شده: %d | باقیمانده: %d | کل: %d (%d%% انجام شده)\n",
+                   shown_count, done_all, todo_all, total_all, pct);
+        }
     }
 
     free(json);

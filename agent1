@@ -17,11 +17,13 @@ usage() {
 
 دستورها:
   add <عنوان> [true|false]   افزودن تسک جدید
-  list [--done|--todo|--count] نمایش یا شمارش تسک‌ها
+  batch                      افزودن دسته‌ای تسک‌ها از ورودی استاندارد (هر خط یک تسک یا [true|false|1|0]|عنوان)
+  list [--done|--todo|--count] [--search <متن>] [--ignore-case|-i]
+                             نمایش، جستجو یا شمارش تسک‌ها
   toggle <شماره> [true|false] تغییر وضعیت انجام شدن تسک
   del <شماره>                حذف تسک بر اساس شماره
-  check                       اعتبارسنجی فایل tasks.json
-  test                        اجرای مجموعه تست یکپارچه C11
+  check                      اعتبارسنجی فایل tasks.json
+  test                       اجرای مجموعه تست یکپارچه C11
 USAGE
 }
 
@@ -36,6 +38,11 @@ case "$cmd" in
         else
             "$TOOLS_DIR/task_add_c11" "$TASKS_FILE" "$1"
         fi
+        ;;
+    batch)
+        shift
+        ensure_tasks_file
+        "$TOOLS_DIR/task_add_c11" --batch "$TASKS_FILE"
         ;;
     list)
         shift
