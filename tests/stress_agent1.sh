@@ -64,6 +64,44 @@ echo "  • تعداد نتایج جستجو + high      : $CNT_SEARCH"
 echo "  • زمان کل شمارش + جستجو + فیلتر : $((T_Q1 - T_Q0)) ms"
 
 echo ""
-echo "=== ۳. تست سلامت پایه و پاک‌سازی فایل موقت ==="
+echo "=== ۳. تست فشار عملیات toggle، edit و del روی تسک‌های زیاد ==="
+SAMPLE_IDS=(1 50 250 1000 2500 4000 4999)
+
+T_TOG0=$(now_ms)
+for id in "${SAMPLE_IDS[@]}"; do
+    AGENT1_TASKS_FILE="$STRESS_JSON" ./agent1 toggle "$id" >/dev/null
+done
+T_TOG1=$(now_ms)
+CNT_DONE=$(AGENT1_TASKS_FILE="$STRESS_JSON" ./agent1 list --done --count)
+[ "$CNT_DONE" -ge "${#SAMPLE_IDS[@]}" ]
+
+T_EDIT0=$(now_ms)
+for idx in "${!SAMPLE_IDS[@]}"; do
+    id="${SAMPLE_IDS[$idx]}"
+    NEW_TITLE="تسک ویرایش‌شده هسته برمتال شماره $((idx + 1)) - اموزش"
+    AGENT1_TASKS_FILE="$STRESS_JSON" ./agent1 edit "$id" "$NEW_TITLE" >/dev/null
+done
+T_EDIT1=$(now_ms)
+MATCH_EDITED=$(AGENT1_TASKS_FILE="$STRESS_JSON" ./agent1 list --search "ویرایش‌شده هسته برمتال" --count)
+[ "$MATCH_EDITED" -eq "${#SAMPLE_IDS[@]}" ]
+
+T_DEL0=$(now_ms)
+for (( i=${#SAMPLE_IDS[@]}-1; i>=0; i-- )); do
+    id="${SAMPLE_IDS[$i]}"
+    AGENT1_TASKS_FILE="$STRESS_JSON" ./agent1 del "$id" >/dev/null
+done
+T_DEL1=$(now_ms)
+
+CNT_AFTER_DEL=$(AGENT1_TASKS_FILE="$STRESS_JSON" ./agent1 list --count)
+EXPECTED_AFTER_DEL=$((CNT_ALL - ${#SAMPLE_IDS[@]}))
+[ "$CNT_AFTER_DEL" -eq "$EXPECTED_AFTER_DEL" ]
+AGENT1_TASKS_FILE="$STRESS_JSON" ./agent1 check >/dev/null
+
+echo "  • زمان toggle روی ${#SAMPLE_IDS[@]} تسک : $((T_TOG1 - T_TOG0)) ms (تعداد انجام‌شده: $CNT_DONE)"
+echo "  • زمان edit روی ${#SAMPLE_IDS[@]} تسک   : $((T_EDIT1 - T_EDIT0)) ms (نتیجه ویرایش: $MATCH_EDITED)"
+echo "  • زمان del روی ${#SAMPLE_IDS[@]} تسک    : $((T_DEL1 - T_DEL0)) ms (تعداد نهایی: $CNT_AFTER_DEL)"
+
+echo ""
+echo "=== ۴. تست سلامت پایه و پاک‌سازی فایل موقت ==="
 ./agent1 test >/dev/null
-echo "✅ تست فشار ایزوله با موفقیت کامل انجام شد."
+echo "✅ تست فشار ایزوله شامل toggle، edit و del با موفقیت کامل انجام شد."
