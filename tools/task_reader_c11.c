@@ -77,6 +77,31 @@ static char *normalize_search_text(const char *s, int ignore_case) {
             i += 2;
             continue;
         }
+        /* ئ (0xD8 0xA6) -> ی فارسی (0xDB 0x8C) */
+        if (c0 == 0xD8 && i + 1 < len && (unsigned char)s[i + 1] == 0xA6) {
+            out[o++] = (char)0xDB;
+            out[o++] = (char)0x8C;
+            i += 2;
+            continue;
+        }
+        /* ؤ (0xD8 0xA4) -> و (0xD9 0x88) */
+        if (c0 == 0xD8 && i + 1 < len && (unsigned char)s[i + 1] == 0xA4) {
+            out[o++] = (char)0xD9;
+            out[o++] = (char)0x88;
+            i += 2;
+            continue;
+        }
+        /* أ (0xD8 0xA3)، إ (0xD8 0xA5)، آ (0xD8 0xA2) -> ا (0xD8 0xA7) */
+        if (c0 == 0xD8 && i + 1 < len) {
+            unsigned char c1 = (unsigned char)s[i + 1];
+            if (c1 == 0xA3 || c1 == 0xA5 || c1 == 0xA2) {
+                out[o++] = (char)0xD8;
+                out[o++] = (char)0xA7;
+                i += 2;
+                continue;
+            }
+        }
+
         /* ة عربی (0xD8 0xA9) -> ه (0xD9 0x87) */
         if (c0 == 0xD8 && i + 1 < len && (unsigned char)s[i + 1] == 0xA9) {
             out[o++] = (char)0xD9;

@@ -123,6 +123,17 @@ static char *escape_json_to_str(const char *s) {
     return out;
 }
 
+static int is_blank_title(const char *s) {
+    if (!s) return 1;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int valid_priority(const char *p) {
     return p && (strcmp(p, "low") == 0 || strcmp(p, "normal") == 0 || strcmp(p, "high") == 0);
 }
@@ -186,7 +197,7 @@ static int append_tasks_to_json(const char *path, char **titles, const int *done
         const char *done_str = dones[i] ? "true" : "false";
         const char *prio = (priorities && priorities[i] && priorities[i][0] != '\0') ? priorities[i] : NULL;
 
-        size_t need = strlen(sep) + strlen(esc) + strlen(done_str) + (prio ? strlen(prio) + 24 : 32);
+        size_t need = strlen(sep) + strlen(esc) + strlen(done_str) + (prio ? strlen(prio) + 64 : 48);
         if (added_len + need + 1 > added_cap) {
             while (added_len + need + 1 > added_cap) added_cap *= 2;
             char *tmp = realloc(added_buf, added_cap);
@@ -273,15 +284,18 @@ int main(int argc, char **argv) {
                 cur_ptr += 2;
             }
 
-            char *prio_val = NULL;
+            char prio_copy[16] = {0};
+            const char *prio_val = NULL;
             char *sep_pos = strchr(cur_ptr, '|');
             if (sep_pos) {
-                *sep_pos = '\0';
-                if (valid_priority(cur_ptr)) {
-                    prio_val = cur_ptr;
-                    cur_ptr = sep_pos + 1;
-                } else {
-                    *sep_pos = '|';
+                size_t p_len = (size_t)(sep_pos - cur_ptr);
+                if (p_len < sizeof(prio_copy)) {
+                    memcpy(prio_copy, cur_ptr, p_len);
+                    prio_copy[p_len] = '\0';
+                    if (valid_priority(prio_copy)) {
+                        prio_val = prio_copy;
+                        cur_ptr = sep_pos + 1;
+                    }
                 }
             }
 
@@ -330,6 +344,10 @@ int main(int argc, char **argv) {
 
     const char *path = argv[1];
     const char *title = argv[2];
+    if (is_blank_title(title)) {
+        fprintf(stderr, "خطا: عنوان تسک نمی‌تواند خالی باشد.\n");
+        return 1;
+    }
     int done_val = 0;
     const char *prio_val = NULL;
 
