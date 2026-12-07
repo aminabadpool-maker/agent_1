@@ -124,12 +124,15 @@ static int matches_filter(enum filter_mode mode, int is_done) {
 int main(int argc, char **argv) {
     const char *path = "tasks.json";
     enum filter_mode mode = FILTER_ALL;
+    int count_only = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--todo") == 0) {
             mode = FILTER_TODO;
         } else if (strcmp(argv[i], "--done") == 0) {
             mode = FILTER_DONE;
+        } else if (strcmp(argv[i], "--count") == 0) {
+            count_only = 1;
         } else if (argv[i][0] != '-') {
             path = argv[i];
         } else {
@@ -208,13 +211,20 @@ int main(int argc, char **argv) {
 
         if (matches_filter(mode, is_done)) {
             shown_count++;
-            printf("%d. [%s] %s\n", total, is_done ? "DONE" : "TODO", title);
+            if (!count_only) {
+                printf("%d. [%s] %s\n", total, is_done ? "DONE" : "TODO", title);
+            }
         }
 
         cur = obj_end + 1;
     }
 
-    printf("نمایش‌داده‌شده: %d | خلاصه کل: %d/%d تسک انجام شده.\n", shown_count, done_count, total);
+    if (count_only) {
+        printf("%d\n", shown_count);
+    } else {
+        printf("نمایش‌داده‌شده: %d | خلاصه کل: %d/%d تسک انجام شده.\n", shown_count, done_count, total);
+    }
+
     free(json);
     return 0;
 }
