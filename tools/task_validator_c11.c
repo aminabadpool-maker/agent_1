@@ -40,15 +40,53 @@ static const char *skip_ws(const char *p) {
     return p;
 }
 
-/* بررسی اینکه در بازه آبجکت کلید "title" وجود داشته و مقدار آن رشته معتبر باشد */
+static int has_odd_backslashes(const char *start, const char *pos) {
+    int count = 0;
+    while (pos > start && *(pos - 1) == '\\') {
+        count++;
+        pos--;
+    }
+    return (count % 2) != 0;
+}
+
+/* یافتن موقعیت شروع کلید سطح اول آبجکت (خارج از رشته‌ها و آبجکت‌های تو در تو) */
+static const char *find_top_level_key(const char *obj_start, const char *obj_end, const char *key) {
+    size_t klen = strlen(key);
+    int in_str = 0;
+    int depth = 0;
+
+    for (const char *p = obj_start; p < obj_end; p++) {
+        if (in_str) {
+            if (*p == '"' && !has_odd_backslashes(obj_start, p)) {
+                in_str = 0;
+            }
+            continue;
+        }
+
+        if (*p == '"') {
+            if (depth == 1 && (size_t)(obj_end - p) >= klen + 2 &&
+                strncmp(p + 1, key, klen) == 0 && p[klen + 1] == '"') {
+                return p;
+            }
+            in_str = 1;
+        } else if (*p == '{' || *p == '[') {
+            depth++;
+        } else if (*p == '}' || *p == ']') {
+            if (depth > 0) depth--;
+        }
+    }
+    return NULL;
+}
+
+/* بررسی اینکه در بازه آبجکت کلید "title" وجود داشته و مقدار آن رشته غیرخالی معتبر باشد */
 static int has_valid_title(const char *obj_start, const char *obj_end) {
-    const char *k = strstr(obj_start, "\"title\"");
-    if (!k || k >= obj_end) {
+    const char *k = find_top_level_key(obj_start, obj_end, "title");
+    if (!k) {
         return 0;
     }
 
-    const char *colon = strchr(k + 7, ':');
-    if (!colon || colon >= obj_end) {
+    const char *colon = skip_ws(k + 7);
+    if (colon >= obj_end || *colon != ':') {
         return 0;
     }
 
@@ -59,11 +97,7 @@ static int has_valid_title(const char *obj_start, const char *obj_end) {
 
     const char *p = val + 1;
     while (p < obj_end) {
-        if (*p == '\\') {
-            p += 2;
-            continue;
-        }
-        if (*p == '"') {
+        if (*p == '"' && !has_odd_backslashes(val + 1, p)) {
             return (p > val + 1); /* عنوان نباید خالی باشد */
         }
         p++;
@@ -73,13 +107,13 @@ static int has_valid_title(const char *obj_start, const char *obj_end) {
 
 /* بررسی اینکه کلید "done" وجود داشته و مقدار آن دقیقاً true یا false باشد */
 static int has_valid_done(const char *obj_start, const char *obj_end) {
-    const char *k = strstr(obj_start, "\"done\"");
-    if (!k || k >= obj_end) {
+    const char *k = find_top_level_key(obj_start, obj_end, "done");
+    if (!k) {
         return 0;
     }
 
-    const char *colon = strchr(k + 6, ':');
-    if (!colon || colon >= obj_end) {
+    const char *colon = skip_ws(k + 6);
+    if (colon >= obj_end || *colon != ':') {
         return 0;
     }
 
@@ -155,7 +189,7 @@ int main(int argc, char **argv) {
         const char *scan = obj_start;
 
         while (*scan != '\0') {
-            if (*scan == '"' && (scan == obj_start || *(scan - 1) != '\\')) {
+            if (*scan == '"' && !has_odd_backslashes(obj_start, scan)) {
                 in_str = !in_str;
             } else if (!in_str) {
                 if (*scan == '{') depth++;

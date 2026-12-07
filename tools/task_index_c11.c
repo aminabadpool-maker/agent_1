@@ -40,16 +40,21 @@ static char *slurp_file(const char *path, size_t *out_len) {
 
 static int atomic_write_str(const char *path, const char *data, size_t len) {
     size_t plen = strlen(path);
-    char *tmp = malloc(plen + 32);
+    size_t cap = plen + 64;
+    char *tmp = malloc(cap);
     if (!tmp) return 0;
-    snprintf(tmp, plen + 32, "%s.idxtmp.%ld.%d", path, (long)getpid(), rand());
+    int written = snprintf(tmp, cap, "%s.idxtmp.%ld.%d", path, (long)getpid(), rand());
+    if (written <= 0 || (size_t)written >= cap) {
+        free(tmp);
+        return 0;
+    }
 
     FILE *fp = fopen(tmp, "wb");
     if (!fp) {
         free(tmp);
         return 0;
     }
-    size_t w = fwrite(data, 1, len, fp);
+    size_t w = (len > 0) ? fwrite(data, 1, len, fp) : 0;
     int ok = (w == len && fflush(fp) == 0 && fclose(fp) == 0);
     if (!ok) {
         unlink(tmp);
@@ -65,28 +70,46 @@ static int atomic_write_str(const char *path, const char *data, size_t len) {
     return 1;
 }
 
-/* شمارش سریع آبجکت‌های top-level با پیمایش یک‌باره بدون تخصیص اضافی */
-static size_t count_json_tasks(const char *json) {
+static int has_odd_backslashes(const char *start, const char *pos) {
+    int count = 0;
+    while (pos > start && *(pos - 1) == '\\') {
+        count++;
+        pos--;
+    }
+    return (count % 2) != 0;
+}
+
+/* شمارش آبجکت‌های top-level درون آرایه با پیمایش یک‌باره و ایمن در برابر رشته‌ها */
+static size_t count_json_tasks(const char *json, int *out_valid_root) {
+    if (out_valid_root) *out_valid_root = 0;
+    const char *p = json;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '[') return 0;
+
     size_t count = 0;
     int in_string = 0;
     int depth = 0;
-    for (size_t i = 0; json[i] != '\0'; i++) {
-        char c = json[i];
+    const char *root = p;
+
+    for (const char *cur = p; *cur != '\0'; cur++) {
+        char c = *cur;
         if (in_string) {
-            if (c == '\\' && json[i + 1] != '\0') {
-                i++;
-            } else if (c == '"') {
+            if (c == '"' && !has_odd_backslashes(root, cur)) {
                 in_string = 0;
             }
             continue;
         }
         if (c == '"') {
             in_string = 1;
-        } else if (c == '{') {
-            if (depth == 1) count++;
+        } else if (c == '[' || c == '{') {
+            if (c == '{' && depth == 1) count++;
             depth++;
-        } else if (c == '}') {
+        } else if (c == ']' || c == '}') {
             if (depth > 0) depth--;
+            if (c == ']' && depth == 0) {
+                if (out_valid_root) *out_valid_root = 1;
+                break;
+            }
         }
     }
     return count;
@@ -100,8 +123,10 @@ static int build_index(const char *json_path, const char *idx_path) {
     char *json = slurp_file(json_path, &jlen);
     if (!json) return 0;
 
-    size_t total = count_json_tasks(json);
+    int valid_root = 0;
+    size_t total = count_json_tasks(json, &valid_root);
     free(json);
+    if (!valid_root) return 0;
 
     char meta[256];
     int mlen = snprintf(
