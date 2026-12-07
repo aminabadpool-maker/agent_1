@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TOOLS_DIR="$SCRIPT_DIR/tools"
 TASKS_FILE="${AGENT1_TASKS_FILE:-$HOME/.agent1_tasks.json}"
+BACKUP_SCRIPT="${AGENT1_BACKUP_SCRIPT:-$SCRIPT_DIR/backup_tasks.sh}"
+VALIDATOR_BIN="${AGENT1_VALIDATOR:-$TOOLS_DIR/task_validator_c11}"
 
 ensure_tasks_file() {
     if [ ! -f "$TASKS_FILE" ]; then
@@ -83,6 +85,7 @@ usage() {
   toggle <شماره> [true|false] تغییر وضعیت انجام شدن تسک
   del <شماره>                حذف تسک بر اساس شماره
   clean                      حذف تمام تسک‌های انجام‌شده (done=true)
+  backup                     ایجاد نسخه پشتیبان ایمن و تاییدشده از فایل تسک‌ها
   check                      اعتبارسنجی فایل تسک‌ها
   test                       اجرای مجموعه تست یکپارچه C11
 USAGE
@@ -131,6 +134,17 @@ case "$cmd" in
     clean)
         ensure_tasks_file
         "$TOOLS_DIR/task_clean_c11" "$TASKS_FILE"
+        ;;
+    backup)
+        shift
+        [ "$#" -eq 0 ] || { usage; exit 1; }
+        ensure_tasks_file
+        if [ -x "$BACKUP_SCRIPT" ]; then
+            AGENT1_TASKS_FILE="$TASKS_FILE" AGENT1_VALIDATOR="$VALIDATOR_BIN" "$BACKUP_SCRIPT"
+        else
+            echo "❌ اسکریپت پشتیبان‌گیری یافت نشد یا قابل اجرا نیست: $BACKUP_SCRIPT" >&2
+            exit 1
+        fi
         ;;
     check)
         ensure_tasks_file
