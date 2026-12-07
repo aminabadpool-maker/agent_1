@@ -1,15 +1,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
 #include <unistd.h>
 
 static int write_file_atomic(const char *path, const char *data, size_t len) {
     size_t plen = strlen(path);
-    char *tmp_path = malloc(plen + 32);
+    char *tmp_path = malloc(plen + 48);
     if (!tmp_path) return 0;
 
-    snprintf(tmp_path, plen + 32, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
+    snprintf(tmp_path, plen + 48, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
 
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
@@ -18,7 +17,7 @@ static int write_file_atomic(const char *path, const char *data, size_t len) {
         return 0;
     }
 
-    size_t n = fwrite(data, 1, len, fp);
+    size_t n = (len > 0) ? fwrite(data, 1, len, fp) : 0;
     int flushed = (fflush(fp) == 0);
     int closed = (fclose(fp) == 0);
 
@@ -71,17 +70,21 @@ static char *read_file_all(const char *path, size_t *out_len) {
     return buf;
 }
 
-static int write_file_all(const char *path, const char *data, size_t len) {
-    int _atomic_ok = write_file_atomic(path, data, len);
-    size_t w = _atomic_ok ? (size_t)(len) : 0;
-    return w == len;
-}
-
 static const char *skip_ws(const char *p) {
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
         p++;
     }
     return p;
+}
+
+/* شمارش بک‌اسلش‌های متوالی بلافاصله قبل از موقعیت فعلی */
+static int has_odd_backslashes(const char *start, const char *pos) {
+    int count = 0;
+    while (pos > start && *(pos - 1) == '\\') {
+        count++;
+        pos--;
+    }
+    return (count % 2) != 0;
 }
 
 int main(int argc, char **argv) {
@@ -91,11 +94,13 @@ int main(int argc, char **argv) {
     }
 
     const char *path = argv[1];
-    int target_idx = atoi(argv[2]);
-    if (target_idx <= 0) {
+    char *endptr = NULL;
+    long target_long = strtol(argv[2], &endptr, 10);
+    if (endptr == argv[2] || *endptr != '\0' || target_long <= 0) {
         fprintf(stderr, "خطا: شماره تسک باید عددی بزرگ‌تر از صفر باشد.\n");
         return 1;
     }
+    int target_idx = (int)target_long;
 
     int force_mode = -1; /* -1: toggle, 1: true, 0: false */
     if (argc == 4) {
@@ -124,7 +129,6 @@ int main(int argc, char **argv) {
 
     int current_idx = 0;
     const char *cur = p + 1;
-    int updated = 0;
 
     while (*cur != '\0') {
         cur = skip_ws(cur);
@@ -145,7 +149,7 @@ int main(int argc, char **argv) {
         const char *scan = obj_start;
 
         while (*scan != '\0') {
-            if (*scan == '"' && (scan == obj_start || *(scan - 1) != '\\')) {
+            if (*scan == '"' && !has_odd_backslashes(obj_start, scan)) {
                 in_str = !in_str;
             } else if (!in_str) {
                 if (*scan == '{') depth++;
@@ -167,51 +171,52 @@ int main(int argc, char **argv) {
         if (current_idx == target_idx) {
             const char *k = strstr(obj_start, "\"done\"");
             while (k && k < scan) {
-                const char *colon = strchr(k + 6, ':');
-                if (!colon || colon >= scan) break;
-                const char *val = skip_ws(colon + 1);
+                if (!has_odd_backslashes(obj_start, k)) {
+                    const char *colon = strchr(k + 6, ':');
+                    if (!colon || colon >= scan) break;
+                    const char *val = skip_ws(colon + 1);
 
-                int old_done = -1;
-                size_t old_len = 0;
-                if (val + 4 <= scan && strncmp(val, "true", 4) == 0) {
-                    old_done = 1;
-                    old_len = 4;
-                } else if (val + 5 <= scan && strncmp(val, "false", 5) == 0) {
-                    old_done = 0;
-                    old_len = 5;
-                }
-
-                if (old_done != -1) {
-                    int new_done = (force_mode != -1) ? force_mode : !old_done;
-                    const char *new_str = new_done ? "true" : "false";
-                    size_t new_len = strlen(new_str);
-
-                    size_t prefix_len = (size_t)(val - json);
-                    size_t suffix_len = len - (prefix_len + old_len);
-                    size_t out_len = prefix_len + new_len + suffix_len;
-
-                    char *out = malloc(out_len + 1);
-                    if (!out) {
-                        free(json);
-                        return 1;
+                    int old_done = -1;
+                    size_t old_len = 0;
+                    if ((size_t)(scan - val) >= 4 && strncmp(val, "true", 4) == 0) {
+                        old_done = 1;
+                        old_len = 4;
+                    } else if ((size_t)(scan - val) >= 5 && strncmp(val, "false", 5) == 0) {
+                        old_done = 0;
+                        old_len = 5;
                     }
 
-                    memcpy(out, json, prefix_len);
-                    memcpy(out + prefix_len, new_str, new_len);
-                    memcpy(out + prefix_len + new_len, val + old_len, suffix_len);
-                    out[out_len] = '\0';
+                    if (old_done != -1) {
+                        int new_done = (force_mode != -1) ? force_mode : !old_done;
+                        const char *new_str = new_done ? "true" : "false";
+                        size_t new_len = new_done ? 4 : 5;
 
-                    int ok = write_file_all(path, out, out_len);
-                    free(out);
-                    free(json);
+                        size_t prefix_len = (size_t)(val - json);
+                        size_t suffix_len = len - (prefix_len + old_len);
+                        size_t out_len = prefix_len + new_len + suffix_len;
 
-                    if (!ok) return 1;
-                    printf("تسک #%d از %s به %s تغییر یافت.\n",
-                           target_idx,
-                           old_done ? "true" : "false",
-                           new_str);
-                    updated = 1;
-                    return 0;
+                        char *out = malloc(out_len + 1);
+                        if (!out) {
+                            free(json);
+                            return 1;
+                        }
+
+                        memcpy(out, json, prefix_len);
+                        memcpy(out + prefix_len, new_str, new_len);
+                        memcpy(out + prefix_len + new_len, val + old_len, suffix_len);
+                        out[out_len] = '\0';
+
+                        int ok = write_file_atomic(path, out, out_len);
+                        free(out);
+                        free(json);
+
+                        if (!ok) return 1;
+                        printf("تسک #%d از %s به %s تغییر یافت.\n",
+                               target_idx,
+                               old_done ? "true" : "false",
+                               new_str);
+                        return 0;
+                    }
                 }
                 k = strstr(k + 6, "\"done\"");
             }
@@ -220,9 +225,7 @@ int main(int argc, char **argv) {
         cur = scan + 1;
     }
 
-    if (!updated) {
-        fprintf(stderr, "خطا: تسک شماره %d پیدا نشد یا کلید 'done' معتبر نداشت.\n", target_idx);
-    }
+    fprintf(stderr, "خطا: تسک شماره %d پیدا نشد یا کلید 'done' معتبر نداشت.\n", target_idx);
     free(json);
     return 1;
 }

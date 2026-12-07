@@ -1,8 +1,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-static char *read_file_all(const char *path) {
+static char *read_file_all(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
         perror("fopen");
@@ -30,17 +31,16 @@ static char *read_file_all(const char *path) {
     size_t n = fread(buf, 1, (size_t)sz, fp);
     buf[n] = '\0';
     fclose(fp);
+    if (out_len) *out_len = n;
     return buf;
 }
 
-#include <unistd.h>
-
 static int write_file_atomic(const char *path, const char *data, size_t len) {
     size_t plen = strlen(path);
-    char *tmp_path = malloc(plen + 32);
+    char *tmp_path = malloc(plen + 48);
     if (!tmp_path) return 0;
 
-    snprintf(tmp_path, plen + 32, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
+    snprintf(tmp_path, plen + 48, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
 
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
@@ -49,7 +49,7 @@ static int write_file_atomic(const char *path, const char *data, size_t len) {
         return 0;
     }
 
-    size_t n = fwrite(data, 1, len, fp);
+    size_t n = (len > 0) ? fwrite(data, 1, len, fp) : 0;
     int flushed = (fflush(fp) == 0);
     int closed = (fclose(fp) == 0);
 
@@ -77,43 +77,55 @@ static const char *skip_ws(const char *p) {
     return p;
 }
 
-static char *escape_json_to_str(const char *s) {
-    size_t cap = strlen(s) * 2 + 1;
+static int ensure_cap(char **buf, size_t *cap, size_t needed) {
+    if (needed <= *cap) return 1;
+    size_t next_cap = (*cap > 0) ? *cap : 256;
+    while (next_cap < needed) {
+        next_cap = next_cap + (next_cap >> 1) + 64;
+    }
+    char *tmp = realloc(*buf, next_cap);
+    if (!tmp) return 0;
+    *buf = tmp;
+    *cap = next_cap;
+    return 1;
+}
+
+static char *escape_json_to_str(const char *s, size_t *out_esc_len) {
+    size_t slen = strlen(s);
+    size_t cap = slen + 32;
     char *out = malloc(cap);
     if (!out) return NULL;
     size_t pos = 0;
 
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char c = (unsigned char)s[i];
         const char *rep = NULL;
-        switch (*p) {
-            case '"':  rep = "\\\""; break;
-            case '\\': rep = "\\\\"; break;
-            case '\n': rep = "\\n";  break;
-            case '\r': rep = "\\r";  break;
-            case '\t': rep = "\\t";  break;
+        size_t rlen = 0;
+        switch (c) {
+            case '"':  rep = "\\\""; rlen = 2; break;
+            case '\\': rep = "\\\\"; rlen = 2; break;
+            case '\n': rep = "\\n";  rlen = 2; break;
+            case '\r': rep = "\\r";  rlen = 2; break;
+            case '\t': rep = "\\t";  rlen = 2; break;
             default:   break;
         }
         if (rep) {
-            size_t rlen = strlen(rep);
-            if (pos + rlen + 1 > cap) {
-                cap = (pos + rlen + 1) * 2;
-                char *tmp = realloc(out, cap);
-                if (!tmp) { free(out); return NULL; }
-                out = tmp;
+            if (!ensure_cap(&out, &cap, pos + rlen + 1)) {
+                free(out);
+                return NULL;
             }
             memcpy(out + pos, rep, rlen);
             pos += rlen;
         } else {
-            if (pos + 2 > cap) {
-                cap *= 2;
-                char *tmp = realloc(out, cap);
-                if (!tmp) { free(out); return NULL; }
-                out = tmp;
+            if (!ensure_cap(&out, &cap, pos + 2)) {
+                free(out);
+                return NULL;
             }
-            out[pos++] = (char)*p;
+            out[pos++] = (char)c;
         }
     }
     out[pos] = '\0';
+    if (out_esc_len) *out_esc_len = pos;
     return out;
 }
 
@@ -167,10 +179,12 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    char *esc_title = escape_json_to_str(new_title);
+    size_t esc_len = 0;
+    char *esc_title = escape_json_to_str(new_title, &esc_len);
     if (!esc_title) return 1;
 
-    char *json = read_file_all(path);
+    size_t json_len = 0;
+    char *json = read_file_all(path, &json_len);
     if (!json) {
         free(esc_title);
         return 1;
@@ -184,7 +198,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    size_t cap = strlen(json) + strlen(esc_title) + 128;
+    size_t cap = json_len + esc_len + 256;
     char *out = malloc(cap);
     if (!out) {
         free(esc_title);
@@ -246,7 +260,7 @@ int main(int argc, char **argv) {
         current_idx++;
 
         const char *sep = (current_idx > 1) ? ",\n  " : "\n  ";
-        size_t sep_len = strlen(sep);
+        size_t sep_len = (current_idx > 1) ? 4 : 3;
 
         if (current_idx == target_idx) {
             int done_val = 0;
@@ -258,42 +272,42 @@ int main(int argc, char **argv) {
                 return 1;
             }
             const char *done_str = done_val ? "true" : "false";
-            size_t need = sep_len + strlen("{\"title\": \"") + strlen(esc_title) + strlen("\", \"done\": ") + strlen(done_str) + 4;
-            if (pos + need + 1 > cap) {
-                cap = (pos + need + 1) * 2;
-                char *tmp = realloc(out, cap);
-                if (!tmp) {
-                    free(out);
-                    free(esc_title);
-                    free(json);
-                    return 1;
-                }
-                out = tmp;
+            size_t done_len = done_val ? 4 : 5;
+            const char *p1 = "{\"title\": \"";
+            const char *p2 = "\", \"done\": ";
+            size_t p1_len = 11;
+            size_t p2_len = 11;
+            size_t need = pos + sep_len + p1_len + esc_len + p2_len + done_len + 2;
+
+            if (!ensure_cap(&out, &cap, need)) {
+                free(out);
+                free(esc_title);
+                free(json);
+                return 1;
             }
-            memcpy(out + pos, sep, sep_len);
-            pos += sep_len;
-            int w = snprintf(out + pos, cap - pos, "{\"title\": \"%s\", \"done\": %s}", esc_title, done_str);
-            if (w > 0) pos += (size_t)w;
+            memcpy(out + pos, sep, sep_len); pos += sep_len;
+            memcpy(out + pos, p1, p1_len); pos += p1_len;
+            memcpy(out + pos, esc_title, esc_len); pos += esc_len;
+            memcpy(out + pos, p2, p2_len); pos += p2_len;
+            memcpy(out + pos, done_str, done_len); pos += done_len;
+            out[pos++] = '}';
+            out[pos] = '\0';
             found_target = 1;
             edited_done = done_val;
         } else {
             size_t obj_len = (size_t)(obj_end - obj_start);
-            size_t need = sep_len + obj_len + 4;
-            if (pos + need + 1 > cap) {
-                cap = (pos + need + 1) * 2;
-                char *tmp = realloc(out, cap);
-                if (!tmp) {
-                    free(out);
-                    free(esc_title);
-                    free(json);
-                    return 1;
-                }
-                out = tmp;
+            size_t need = pos + sep_len + obj_len + 4;
+            if (!ensure_cap(&out, &cap, need)) {
+                free(out);
+                free(esc_title);
+                free(json);
+                return 1;
             }
             memcpy(out + pos, sep, sep_len);
             pos += sep_len;
             memcpy(out + pos, obj_start, obj_len);
             pos += obj_len;
+            out[pos] = '\0';
         }
 
         cur = obj_end;
@@ -301,6 +315,13 @@ int main(int argc, char **argv) {
 
     if (!found_target) {
         fprintf(stderr, "خطا: تسک شماره %ld پیدا نشد.\n", target_idx);
+        free(out);
+        free(esc_title);
+        free(json);
+        return 1;
+    }
+
+    if (!ensure_cap(&out, &cap, pos + 4)) {
         free(out);
         free(esc_title);
         free(json);

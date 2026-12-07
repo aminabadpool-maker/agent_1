@@ -1,15 +1,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
 #include <unistd.h>
 
 static int write_file_atomic(const char *path, const char *data, size_t len) {
     size_t plen = strlen(path);
-    char *tmp_path = malloc(plen + 32);
+    char *tmp_path = malloc(plen + 48);
     if (!tmp_path) return 0;
 
-    snprintf(tmp_path, plen + 32, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
+    snprintf(tmp_path, plen + 48, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
 
     FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
@@ -18,7 +17,7 @@ static int write_file_atomic(const char *path, const char *data, size_t len) {
         return 0;
     }
 
-    size_t n = fwrite(data, 1, len, fp);
+    size_t n = (len > 0) ? fwrite(data, 1, len, fp) : 0;
     int flushed = (fflush(fp) == 0);
     int closed = (fclose(fp) == 0);
 
@@ -55,15 +54,18 @@ static char *read_file_all(const char *path, size_t *out_len) {
     return buf;
 }
 
-static int write_file_all(const char *path, const char *data, size_t len) {
-    int _atomic_ok = write_file_atomic(path, data, len);
-    size_t w = _atomic_ok ? (size_t)(len) : 0;
-    return w == len;
-}
-
 static const char *skip_ws(const char *p) {
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     return p;
+}
+
+static int has_odd_backslashes(const char *start, const char *pos) {
+    int count = 0;
+    while (pos > start && *(pos - 1) == '\\') {
+        count++;
+        pos--;
+    }
+    return (count % 2) != 0;
 }
 
 int main(int argc, char **argv) {
@@ -72,11 +74,13 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *path = argv[1];
-    int target_idx = atoi(argv[2]);
-    if (target_idx <= 0) {
+    char *endptr = NULL;
+    long target_long = strtol(argv[2], &endptr, 10);
+    if (endptr == argv[2] || *endptr != '\0' || target_long <= 0) {
         fprintf(stderr, "خطا: شماره تسک باید بزرگ‌تر از صفر باشد.\n");
         return 1;
     }
+    int target_idx = (int)target_long;
 
     size_t len = 0;
     char *json = read_file_all(path, &len);
@@ -89,42 +93,6 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    int total_items = 0;
-    const char *scan_arr = p + 1;
-    while (*scan_arr != '\0') {
-        scan_arr = skip_ws(scan_arr);
-        if (*scan_arr == ']') break;
-        if (*scan_arr == ',') { scan_arr++; continue; }
-        if (*scan_arr != '{') {
-            fprintf(stderr, "خطا: ساختار آبجکت نامعتبر است.\n");
-            free(json);
-            return 1;
-        }
-        int depth = 0, in_str = 0;
-        const char *s = scan_arr;
-        while (*s != '\0') {
-            if (*s == '"' && (s == scan_arr || *(s - 1) != '\\')) in_str = !in_str;
-            else if (!in_str) {
-                if (*s == '{') depth++;
-                else if (*s == '}') { depth--; if (depth == 0) break; }
-            }
-            s++;
-        }
-        if (*s != '}' || depth != 0) {
-            fprintf(stderr, "خطا: آبجکت JSON بسته نشده است.\n");
-            free(json);
-            return 1;
-        }
-        total_items++;
-        scan_arr = s + 1;
-    }
-
-    if (target_idx > total_items) {
-        fprintf(stderr, "خطا: تسک شماره %d وجود ندارد (کل: %d).\n", target_idx, total_items);
-        free(json);
-        return 1;
-    }
-
     char *out = malloc(len + 32);
     if (!out) { free(json); return 1; }
 
@@ -132,37 +100,69 @@ int main(int argc, char **argv) {
     out[pos++] = '[';
     out[pos++] = '\n';
 
-    int current_idx = 0, emitted = 0;
+    int current_idx = 0;
+    int emitted = 0;
+    int found_target = 0;
     const char *cur = p + 1;
+
     while (*cur != '\0') {
         cur = skip_ws(cur);
         if (*cur == ']') break;
         if (*cur == ',') { cur++; continue; }
-        if (*cur == '{') {
-            const char *obj_start = cur;
-            int depth = 0, in_str = 0;
-            const char *s = obj_start;
-            while (*s != '\0') {
-                if (*s == '"' && (s == obj_start || *(s - 1) != '\\')) in_str = !in_str;
-                else if (!in_str) {
-                    if (*s == '{') depth++;
-                    else if (*s == '}') { depth--; if (depth == 0) break; }
-                }
-                s++;
-            }
-            current_idx++;
-            if (current_idx != target_idx) {
-                size_t obj_len = (size_t)(s - obj_start + 1);
-                if (emitted > 0) { out[pos++] = ','; out[pos++] = '\n'; }
-                out[pos++] = ' '; out[pos++] = ' ';
-                memcpy(out + pos, obj_start, obj_len);
-                pos += obj_len;
-                emitted++;
-            }
-            cur = s + 1;
-        } else {
-            cur++;
+        if (*cur != '{') {
+            fprintf(stderr, "خطا: ساختار آبجکت نامعتبر است.\n");
+            free(out);
+            free(json);
+            return 1;
         }
+
+        const char *obj_start = cur;
+        int depth = 0;
+        int in_str = 0;
+        const char *s = obj_start;
+        while (*s != '\0') {
+            if (*s == '"' && !has_odd_backslashes(obj_start, s)) {
+                in_str = !in_str;
+            } else if (!in_str) {
+                if (*s == '{') depth++;
+                else if (*s == '}') {
+                    depth--;
+                    if (depth == 0) break;
+                }
+            }
+            s++;
+        }
+
+        if (*s != '}' || depth != 0) {
+            fprintf(stderr, "خطا: آبجکت JSON بسته نشده است.\n");
+            free(out);
+            free(json);
+            return 1;
+        }
+
+        current_idx++;
+        if (current_idx == target_idx) {
+            found_target = 1;
+        } else {
+            size_t obj_len = (size_t)(s - obj_start + 1);
+            if (emitted > 0) {
+                out[pos++] = ',';
+                out[pos++] = '\n';
+            }
+            out[pos++] = ' ';
+            out[pos++] = ' ';
+            memcpy(out + pos, obj_start, obj_len);
+            pos += obj_len;
+            emitted++;
+        }
+        cur = s + 1;
+    }
+
+    if (!found_target) {
+        fprintf(stderr, "خطا: تسک شماره %d وجود ندارد (کل: %d).\n", target_idx, current_idx);
+        free(out);
+        free(json);
+        return 1;
     }
 
     out[pos++] = '\n';
@@ -170,7 +170,7 @@ int main(int argc, char **argv) {
     out[pos++] = '\n';
     out[pos] = '\0';
 
-    int ok = write_file_all(path, out, pos);
+    int ok = write_file_atomic(path, out, pos);
     free(out);
     free(json);
     if (!ok) return 1;
