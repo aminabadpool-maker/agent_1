@@ -20,6 +20,7 @@ usage() {
   batch                      افزودن دسته‌ای تسک‌ها از ورودی استاندارد (هر خط یک تسک یا [true|false|1|0]|عنوان)
   list [--done|--todo|--count] [--search <متن>] [--ignore-case|-i]
                              نمایش، جستجو یا شمارش تسک‌ها
+  edit <شماره> <عنوان_جدید> ویرایش عنوان تسک موجود
   toggle <شماره> [true|false] تغییر وضعیت انجام شدن تسک
   del <شماره>                حذف تسک بر اساس شماره
   clean                      حذف تمام تسک‌های انجام‌شده (done=true)
@@ -49,6 +50,12 @@ case "$cmd" in
         shift
         ensure_tasks_file
         "$TOOLS_DIR/task_reader_c11" "$@" "$TASKS_FILE"
+        ;;
+    edit)
+        shift
+        [ "$#" -eq 2 ] || { usage; exit 1; }
+        ensure_tasks_file
+        "$TOOLS_DIR/task_edit_c11" "$TASKS_FILE" "$1" "$2"
         ;;
     toggle)
         shift

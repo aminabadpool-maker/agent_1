@@ -10,6 +10,7 @@ cc -std=c11 -O2 -Wall -Wextra "$TOOLS_DIR/task_toggle_c11.c"    -o "$TOOLS_DIR/t
 cc -std=c11 -O2 -Wall -Wextra "$TOOLS_DIR/task_del_c11.c"       -o "$TOOLS_DIR/task_del_c11"
 cc -std=c11 -O2 -Wall -Wextra "$TOOLS_DIR/task_validator_c11.c" -o "$TOOLS_DIR/task_validator_c11"
 cc -std=c11 -O2 -Wall -Wextra "$TOOLS_DIR/task_clean_c11.c"     -o "$TOOLS_DIR/task_clean_c11"
+cc -std=c11 -O2 -Wall -Wextra "$TOOLS_DIR/task_edit_c11.c"      -o "$TOOLS_DIR/task_edit_c11"
 
 TMP_BASE="${TMPDIR:-$HOME/.cache}"
 mkdir -p "$TMP_BASE"
@@ -51,6 +52,11 @@ AGENT1_TASKS_FILE="$TMP_JSON" "$ROOT_DIR/agent1" clean >/dev/null
 "$TOOLS_DIR/task_validator_c11" "$TMP_JSON" >/dev/null
 [ "$("$TOOLS_DIR/task_reader_c11" --done --count "$TMP_JSON")" = "0" ]
 [ "$("$TOOLS_DIR/task_reader_c11" --todo --count "$TMP_JSON")" = "2" ]
+
+# تست ویرایش عنوان تسک edit
+AGENT1_TASKS_FILE="$TMP_JSON" "$ROOT_DIR/agent1" edit 1 "تسک اول ویرایش‌شده" >/dev/null
+"$TOOLS_DIR/task_validator_c11" "$TMP_JSON" >/dev/null
+"$TOOLS_DIR/task_reader_c11" --search "ویرایش‌شده" "$TMP_JSON" | grep -q "تسک اول ویرایش‌شده"
 
 # تست موارد خطا
 if "$TOOLS_DIR/task_validator_c11" /nonexistent/path/tasks.json >/dev/null 2>&1; then
