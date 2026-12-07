@@ -43,4 +43,17 @@ if ./tools/task_validator_c11 "$TMP_BAD" >/dev/null 2>&1; then
     exit 1
 fi
 
+# --- search tests ---
+SEARCH_OUT="$(./tools/task_reader_c11 --search "سوم" "$TMP_JSON")"
+echo "$SEARCH_OUT" | grep -q "تسک سوم"
+! echo "$SEARCH_OUT" | grep -q "تسک اول"
+
+EMPTY_SEARCH_CNT="$(./tools/task_reader_c11 --search "وجود_ندارد_ابدا" --count "$TMP_JSON")"
+[ "$EMPTY_SEARCH_CNT" = "0" ]
+
+if ./tools/task_reader_c11 --search "$TMP_JSON" >/dev/null 2>&1; then
+    echo "❌ خطا: --search بدون مقدار باید رد می‌شد!"
+    exit 1
+fi
+
 echo "✅ مجموعه تست یکپارچه و تست‌های خطا موفق بود (کل: $TOTAL | انجام‌شده: $DONE_CNT | باقیمانده: $TODO_CNT)."
