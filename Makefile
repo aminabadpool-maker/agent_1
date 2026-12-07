@@ -17,3 +17,7 @@ clean_bins:
 
 clean:
 	rm -f tools/*_c11 tools/pi_budget tools/pi_guard tools/pi_lib_demo tools/pi_stress tools/pi_telemetry tools/*.o *.o
+.PHONY: stress
+
+stress: all
+	./tests/stress_agent1.sh
