@@ -15,6 +15,18 @@ now_ms() {
     fi
 }
 
+make_long_title() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'print("کرنل_برمتال_" + ("ا" * 4000) + "_پایان")'
+    else
+        awk 'BEGIN {
+            printf "کرنل_برمتال_"
+            for (i = 1; i <= 4000; i++) printf "ا"
+            printf "_پایان\n"
+        }'
+    fi
+}
+
 make all >/dev/null
 
 TMP_BASE="${TMPDIR:-$HOME/.cache}"
@@ -23,7 +35,7 @@ STRESS_JSON="$(mktemp "$TMP_BASE/agent1_isolated_stress.XXXXXX.json")"
 trap 'rm -f "$STRESS_JSON" "${STRESS_JSON}".*' EXIT
 
 echo "=== ۱. تست عنوان طولانی و کاراکترهای خاص / هم‌ارزی فارسی-عربی ==="
-LONG_TITLE="$(python3 -c 'print("کرنل_برمتال_" + ("ا" * 4000) + "_پایان")')"
+LONG_TITLE="$(make_long_title)"
 SPECIAL_TITLE='تسک خاص: "نقل‌قول" \ بک‌اسلش / اسلش @ # $ % & * ( ) [ ] { } + = ~ ` - اموزش و مساله یئک'
 
 AGENT1_TASKS_FILE="$STRESS_JSON" ./agent1 add "$LONG_TITLE" false high >/dev/null
