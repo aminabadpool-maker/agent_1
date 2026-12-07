@@ -13,3 +13,7 @@ tools/%_c11: tools/%_c11.c
 
 clean_bins:
 	rm -f $(BINS)
+.PHONY: clean
+
+clean:
+	rm -f tools/*_c11 tools/pi_budget tools/pi_guard tools/pi_lib_demo tools/pi_stress tools/pi_telemetry tools/*.o *.o
