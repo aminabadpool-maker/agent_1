@@ -51,6 +51,22 @@ int main(int argc, char **argv) {
     size_t len = 0;
     char *json = read_file_all(path, &len);
     if (!json) return 1;
+
+    int only_ws = 1;
+    for (size_t i = 0; i < len; i++) {
+        if (json[i] != ' ' && json[i] != '\t' && json[i] != '\r' && json[i] != '\n') {
+            only_ws = 0;
+            break;
+        }
+    }
+    if (len == 0 || only_ws) {
+        free(json);
+        json = malloc(3);
+        if (!json) return 1;
+        strcpy(json, "[]");
+        len = 2;
+    }
+
     const char *last_bracket = strrchr(json, ']');
     if (!last_bracket) { fprintf(stderr, "خطا: ']' پیدا نشد.\n"); free(json); return 1; }
     int has_items = 0;

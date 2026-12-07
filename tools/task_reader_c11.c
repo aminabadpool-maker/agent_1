@@ -2,12 +2,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum filter_mode {
-    FILTER_ALL = 0,
-    FILTER_TODO = 1,
-    FILTER_DONE = 2
-};
-
 static char *read_file_all(const char *path) {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
@@ -46,129 +40,151 @@ static const char *skip_ws(const char *p) {
     return p;
 }
 
-static int extract_title(const char *obj_start, const char *obj_end, char *out, size_t out_sz) {
-    const char *k = strstr(obj_start, "\"title\"");
-    if (!k || k >= obj_end) {
-        return 0;
-    }
-
-    const char *colon = strchr(k + 7, ':');
-    if (!colon || colon >= obj_end) {
-        return 0;
-    }
-
-    const char *q1 = strchr(colon + 1, '"');
-    if (!q1 || q1 >= obj_end) {
-        return 0;
-    }
-    q1++;
-
-    size_t idx = 0;
-    const char *p = q1;
-    while (p < obj_end && *p != '"') {
-        if (*p == '\\' && (p + 1) < obj_end) {
-            p++;
-            if (*p == 'n') {
-                if (idx + 1 < out_sz) out[idx++] = '\n';
-            } else if (*p == 't') {
-                if (idx + 1 < out_sz) out[idx++] = '\t';
-            } else {
-                if (idx + 1 < out_sz) out[idx++] = *p;
-            }
-        } else {
-            if (idx + 1 < out_sz) out[idx++] = *p;
+static const char *find_matching_quote(const char *p) {
+    while (*p != '\0') {
+        if (*p == '\\' && *(p + 1) != '\0') {
+            p += 2;
+            continue;
+        }
+        if (*p == '"') {
+            return p;
         }
         p++;
     }
-
-    if (p >= obj_end || *p != '"') {
-        return 0;
-    }
-    out[idx] = '\0';
-    return 1;
+    return NULL;
 }
 
-static int extract_done(const char *obj_start, const char *obj_end, int *done_out) {
-    const char *k = strstr(obj_start, "\"done\"");
-    if (!k || k >= obj_end) {
-        *done_out = 0;
-        return 0;
-    }
-
-    const char *colon = strchr(k + 6, ':');
-    if (!colon || colon >= obj_end) {
-        *done_out = 0;
-        return 0;
-    }
-
-    const char *val = skip_ws(colon + 1);
-    if (val + 4 <= obj_end && strncmp(val, "true", 4) == 0) {
-        *done_out = 1;
-        return 1;
-    }
-    if (val + 5 <= obj_end && strncmp(val, "false", 5) == 0) {
-        *done_out = 0;
-        return 1;
-    }
-
+static int parse_title_and_done(const char *obj_start, const char *obj_end, char *title_out, size_t title_cap, int *done_out) {
+    int has_title = 0;
+    int has_done = 0;
+    title_out[0] = '\0';
     *done_out = 0;
-    return 0;
-}
 
-static int matches_filter(enum filter_mode mode, int is_done) {
-    if (mode == FILTER_TODO) return !is_done;
-    if (mode == FILTER_DONE) return is_done;
-    return 1;
+    const char *p = obj_start + 1;
+    while (p < obj_end) {
+        p = skip_ws(p);
+        if (p >= obj_end || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') { p++; continue; }
+
+        const char *key_start = p + 1;
+        const char *key_end = find_matching_quote(key_start);
+        if (!key_end || key_end >= obj_end) break;
+
+        size_t key_len = (size_t)(key_end - key_start);
+        char key[64];
+        if (key_len >= sizeof(key)) key_len = sizeof(key) - 1;
+        memcpy(key, key_start, key_len);
+        key[key_len] = '\0';
+
+        p = skip_ws(key_end + 1);
+        if (p >= obj_end || *p != ':') continue;
+        p = skip_ws(p + 1);
+
+        if (strcmp(key, "title") == 0 && *p == '"') {
+            const char *val_start = p + 1;
+            const char *val_end = find_matching_quote(val_start);
+            if (val_end && val_end <= obj_end) {
+                size_t out_pos = 0;
+                const char *s = val_start;
+                while (s < val_end && out_pos + 1 < title_cap) {
+                    if (*s == '\\' && s + 1 < val_end) {
+                        s++;
+                        if (*s == 'n') title_out[out_pos++] = '\n';
+                        else if (*s == 't') title_out[out_pos++] = '\t';
+                        else if (*s == 'r') title_out[out_pos++] = '\r';
+                        else title_out[out_pos++] = *s;
+                        s++;
+                    } else {
+                        title_out[out_pos++] = *s++;
+                    }
+                }
+                title_out[out_pos] = '\0';
+                has_title = 1;
+                p = val_end + 1;
+            } else {
+                p++;
+            }
+        } else if (strcmp(key, "done") == 0) {
+            if ((size_t)(obj_end - p) >= 4 && strncmp(p, "true", 4) == 0) {
+                *done_out = 1;
+                has_done = 1;
+                p += 4;
+            } else if ((size_t)(obj_end - p) >= 5 && strncmp(p, "false", 5) == 0) {
+                *done_out = 0;
+                has_done = 1;
+                p += 5;
+            } else {
+                p++;
+            }
+        } else {
+            if (*p == '"') {
+                const char *skip_end = find_matching_quote(p + 1);
+                p = skip_end ? skip_end + 1 : p + 1;
+            } else {
+                p++;
+            }
+        }
+    }
+
+    return (has_title && has_done) ? 1 : 0;
 }
 
 int main(int argc, char **argv) {
-    const char *path = "tasks.json";
-    enum filter_mode mode = FILTER_ALL;
+    int filter_mode = 0; /* 0 = همه، 1 = انجام‌شده، 2 = باقیمانده */
     int count_only = 0;
+    const char *search_query = NULL;
+    const char *path = NULL;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--todo") == 0) {
-            mode = FILTER_TODO;
-        } else if (strcmp(argv[i], "--done") == 0) {
-            mode = FILTER_DONE;
-        } else if (strcmp(argv[i], "--count") == 0) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--done") == 0) {
+            filter_mode = 1;
+        } else if (strcmp(arg, "--todo") == 0) {
+            filter_mode = 2;
+        } else if (strcmp(arg, "--count") == 0) {
             count_only = 1;
-        } else if (argv[i][0] != '-') {
-            path = argv[i];
+        } else if (strcmp(arg, "--search") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "خطا: مقدار --search مشخص نشده است.\n");
+                return 1;
+            }
+            search_query = argv[++i];
+        } else if (arg[0] != '-') {
+            path = arg;
         } else {
-            fprintf(stderr, "آرگومان ناشناخته: %s\n", argv[i]);
+            fprintf(stderr, "آرگومان ناشناخته: %s\n", arg);
             return 1;
         }
     }
 
-    char *json = read_file_all(path);
-    if (!json) {
+    if (!path) {
+        fprintf(stderr, "استفاده: %s [--done|--todo|--count] [--search <متن>] <مسیر_json>\n", argv[0]);
         return 1;
     }
 
+    char *json = read_file_all(path);
+    if (!json) return 1;
+
     const char *p = skip_ws(json);
     if (*p != '[') {
-        fprintf(stderr, "خطا: ساختار ریشه باید آرایه JSON باشد.\n");
+        fprintf(stderr, "خطا: ساختار ریشه JSON باید آرایه '[' باشد.\n");
         free(json);
         return 1;
     }
 
-    int total = 0;
-    int done_count = 0;
+    int total_all = 0;
+    int done_all = 0;
     int shown_count = 0;
-    const char *cur = p + 1;
+    int task_num = 0;
 
+    const char *cur = p + 1;
     while (*cur != '\0') {
         cur = skip_ws(cur);
-        if (*cur == ']') {
-            break;
-        }
-        if (*cur == ',') {
-            cur++;
-            continue;
-        }
+        if (*cur == ']') break;
+        if (*cur == ',') { cur++; continue; }
         if (*cur != '{') {
-            fprintf(stderr, "خطا: انتظار آبجکت '{' در تسک‌ها می‌رفت.\n");
+            fprintf(stderr, "خطا: آیتم نامعتبر در آرایه JSON.\n");
             free(json);
             return 1;
         }
@@ -176,53 +192,65 @@ int main(int argc, char **argv) {
         const char *obj_start = cur;
         int depth = 0;
         int in_str = 0;
-        const char *scan = obj_start;
-
-        while (*scan != '\0') {
-            if (*scan == '"' && (scan == obj_start || *(scan - 1) != '\\')) {
+        const char *s = obj_start;
+        while (*s != '\0') {
+            if (*s == '\\' && in_str && *(s + 1) != '\0') {
+                s += 2;
+                continue;
+            }
+            if (*s == '"') {
                 in_str = !in_str;
             } else if (!in_str) {
-                if (*scan == '{') depth++;
-                else if (*scan == '}') {
+                if (*s == '{') depth++;
+                else if (*s == '}') {
                     depth--;
                     if (depth == 0) break;
                 }
             }
-            scan++;
+            s++;
         }
 
-        if (*scan != '}' || depth != 0) {
-            fprintf(stderr, "خطا: آبجکت JSON به‌درستی بسته نشده است.\n");
+        if (*s != '}' || depth != 0) {
+            fprintf(stderr, "خطا: آبجکت JSON بسته نشده است.\n");
             free(json);
             return 1;
         }
 
-        const char *obj_end = scan;
-        char title[512];
-        int is_done = 0;
-
-        if (!extract_title(obj_start, obj_end, title, sizeof(title))) {
-            snprintf(title, sizeof(title), "<بدون عنوان>");
+        char title[1024];
+        int done = 0;
+        if (!parse_title_and_done(obj_start, s, title, sizeof(title), &done)) {
+            fprintf(stderr, "خطا: تسک فاقد title یا done معتبر است.\n");
+            free(json);
+            return 1;
         }
-        extract_done(obj_start, obj_end, &is_done);
 
-        total++;
-        if (is_done) done_count++;
+        task_num++;
+        total_all++;
+        if (done) done_all++;
 
-        if (matches_filter(mode, is_done)) {
+        int match_filter = (filter_mode == 0) ||
+                           (filter_mode == 1 && done) ||
+                           (filter_mode == 2 && !done);
+        int match_search = (search_query == NULL) ||
+                           (strstr(title, search_query) != NULL);
+
+        if (match_filter && match_search) {
             shown_count++;
             if (!count_only) {
-                printf("%d. [%s] %s\n", total, is_done ? "DONE" : "TODO", title);
+                printf("%d. [%s] %s\n", task_num, done ? "DONE" : "TODO", title);
             }
         }
 
-        cur = obj_end + 1;
+        cur = s + 1;
     }
 
     if (count_only) {
-        printf("%d\n", shown_count);
+        if (filter_mode == 1) printf("%d\n", done_all);
+        else if (filter_mode == 2) printf("%d\n", total_all - done_all);
+        else printf("%d\n", total_all);
     } else {
-        printf("نمایش‌داده‌شده: %d | خلاصه کل: %d/%d تسک انجام شده.\n", shown_count, done_count, total);
+        printf("نمایش‌داده‌شده: %d | خلاصه کل: %d/%d تسک انجام شده.\n",
+               shown_count, done_all, total_all);
     }
 
     free(json);
