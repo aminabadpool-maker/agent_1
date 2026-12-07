@@ -79,6 +79,36 @@ static int str_contains_query(const char *haystack, const char *needle, int igno
     return 0;
 }
 
+static void extract_optional_priority(const char *obj_start, const char *obj_end, char *prio_out, size_t prio_cap) {
+    prio_out[0] = '\0';
+    int in_str = 0;
+    for (const char *p = obj_start; p < obj_end; p++) {
+        if (*p == '\\' && in_str && p + 1 < obj_end) {
+            p++;
+            continue;
+        }
+        if (!in_str && (size_t)(obj_end - p) >= 10 && strncmp(p, "\"priority\"", 10) == 0) {
+            const char *q = skip_ws(p + 10);
+            if (q < obj_end && *q == ':') {
+                q = skip_ws(q + 1);
+                if (q < obj_end && *q == '"') {
+                    q++;
+                    const char *v_end = q;
+                    while (v_end < obj_end && *v_end != '"') v_end++;
+                    size_t vlen = (size_t)(v_end - q);
+                    if (vlen >= prio_cap) vlen = prio_cap - 1;
+                    memcpy(prio_out, q, vlen);
+                    prio_out[vlen] = '\0';
+                    return;
+                }
+            }
+        }
+        if (*p == '"') {
+            in_str = !in_str;
+        }
+    }
+}
+
 static int parse_title_and_done(const char *obj_start, const char *obj_end, char *title_out, size_t title_cap, int *done_out) {
     int has_title = 0;
     int has_done = 0;
@@ -160,6 +190,7 @@ int main(int argc, char **argv) {
     int count_only = 0;
     int ignore_case = 0;
     const char *search_query = NULL;
+    const char *priority_filter = NULL;
     const char *path = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -172,6 +203,12 @@ int main(int argc, char **argv) {
             count_only = 1;
         } else if (strcmp(arg, "--ignore-case") == 0 || strcmp(arg, "-i") == 0) {
             ignore_case = 1;
+        } else if (strcmp(arg, "--priority") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "خطا: مقدار --priority مشخص نشده است.\n");
+                return 1;
+            }
+            priority_filter = argv[++i];
         } else if (strcmp(arg, "--search") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "خطا: مقدار --search مشخص نشده است.\n");
@@ -245,6 +282,7 @@ int main(int argc, char **argv) {
         }
 
         char title[1024];
+        char prio[32];
         int done = 0;
         if (!parse_title_and_done(obj_start, s, title, sizeof(title), &done)) {
             fprintf(stderr, "خطا: تسک فاقد title یا done معتبر است.\n");
@@ -253,6 +291,7 @@ int main(int argc, char **argv) {
         }
 
         task_num++;
+        extract_optional_priority(obj_start, s, prio, sizeof(prio));
         total_all++;
         if (done) done_all++;
 
@@ -261,11 +300,17 @@ int main(int argc, char **argv) {
                            (filter_mode == 2 && !done);
         int match_search = (search_query == NULL) ||
                            str_contains_query(title, search_query, ignore_case);
+        int match_priority = (priority_filter == NULL) ||
+                             (strcmp(prio, priority_filter) == 0);
 
-        if (match_filter && match_search) {
+        if (match_filter && match_search && match_priority) {
             shown_count++;
             if (!count_only) {
-                printf("%d. [%s] %s\n", task_num, done ? "DONE" : "TODO", title);
+                if (prio[0] != '\0') {
+                    printf("%d. [%s] (%s) %s\n", task_num, done ? "DONE" : "TODO", prio, title);
+                } else {
+                    printf("%d. [%s] %s\n", task_num, done ? "DONE" : "TODO", title);
+                }
             }
         }
 
@@ -276,9 +321,9 @@ int main(int argc, char **argv) {
     int pct = (total_all > 0) ? ((done_all * 100) / total_all) : 0;
 
     if (count_only) {
-        if (filter_mode == 1) printf("%d\n", done_all);
+        if (search_query != NULL || priority_filter != NULL) printf("%d\n", shown_count);
+        else if (filter_mode == 1) printf("%d\n", done_all);
         else if (filter_mode == 2) printf("%d\n", todo_all);
-        else if (search_query != NULL) printf("%d\n", shown_count);
         else printf("%d\n", total_all);
     } else {
         if (search_query != NULL) {

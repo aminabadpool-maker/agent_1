@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static char *read_file_all(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
@@ -34,15 +35,39 @@ static char *read_file_all(const char *path, size_t *out_len) {
     return buf;
 }
 
-static int write_file_all(const char *path, const char *data, size_t len) {
-    FILE *fp = fopen(path, "wb");
+static int write_file_atomic(const char *path, const char *data, size_t len) {
+    size_t plen = strlen(path);
+    char *tmp_path = malloc(plen + 32);
+    if (!tmp_path) return 0;
+
+    snprintf(tmp_path, plen + 32, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
+
+    FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
-        perror("fopen");
+        perror("fopen tmp");
+        free(tmp_path);
         return 0;
     }
+
     size_t n = fwrite(data, 1, len, fp);
-    fclose(fp);
-    return n == len;
+    int flushed = (fflush(fp) == 0);
+    int closed = (fclose(fp) == 0);
+
+    if (n != len || !flushed || !closed) {
+        unlink(tmp_path);
+        free(tmp_path);
+        return 0;
+    }
+
+    if (rename(tmp_path, path) != 0) {
+        perror("rename");
+        unlink(tmp_path);
+        free(tmp_path);
+        return 0;
+    }
+
+    free(tmp_path);
+    return 1;
 }
 
 static void print_json_escaped(FILE *out, const char *s) {
@@ -98,7 +123,11 @@ static char *escape_json_to_str(const char *s) {
     return out;
 }
 
-static int append_tasks_to_json(const char *path, char **titles, const int *dones, size_t count) {
+static int valid_priority(const char *p) {
+    return p && (strcmp(p, "low") == 0 || strcmp(p, "normal") == 0 || strcmp(p, "high") == 0);
+}
+
+static int append_tasks_to_json(const char *path, char **titles, const int *dones, char *const *priorities, size_t count) {
     if (count == 0) return 1;
 
     size_t len = 0;
@@ -137,7 +166,6 @@ static int append_tasks_to_json(const char *path, char **titles, const int *done
         break;
     }
 
-    /* ساخت رشته‌ی تسک‌های جدید در حافظه */
     size_t added_cap = 256;
     size_t added_len = 0;
     char *added_buf = malloc(added_cap);
@@ -156,7 +184,9 @@ static int append_tasks_to_json(const char *path, char **titles, const int *done
         }
         const char *sep = (has_existing_item || i > 0) ? ",\n" : "\n";
         const char *done_str = dones[i] ? "true" : "false";
-        size_t need = strlen(sep) + strlen("  {\"title\": \"") + strlen(esc) + strlen("\", \"done\": ") + strlen(done_str) + 3;
+        const char *prio = (priorities && priorities[i] && priorities[i][0] != '\0') ? priorities[i] : NULL;
+
+        size_t need = strlen(sep) + strlen(esc) + strlen(done_str) + (prio ? strlen(prio) + 24 : 32);
         if (added_len + need + 1 > added_cap) {
             while (added_len + need + 1 > added_cap) added_cap *= 2;
             char *tmp = realloc(added_buf, added_cap);
@@ -168,8 +198,17 @@ static int append_tasks_to_json(const char *path, char **titles, const int *done
             }
             added_buf = tmp;
         }
-        int w = snprintf(added_buf + added_len, added_cap - added_len,
-                         "%s  {\"title\": \"%s\", \"done\": %s}", sep, esc, done_str);
+
+        int w = 0;
+        if (prio) {
+            w = snprintf(added_buf + added_len, added_cap - added_len,
+                         "%s  {\"title\": \"%s\", \"done\": %s, \"priority\": \"%s\"}",
+                         sep, esc, done_str, prio);
+        } else {
+            w = snprintf(added_buf + added_len, added_cap - added_len,
+                         "%s  {\"title\": \"%s\", \"done\": %s}",
+                         sep, esc, done_str);
+        }
         if (w > 0) added_len += (size_t)w;
         free(esc);
     }
@@ -187,7 +226,7 @@ static int append_tasks_to_json(const char *path, char **titles, const int *done
     memcpy(out + prefix_len, added_buf, added_len);
     memcpy(out + prefix_len + added_len, last_bracket, suffix_len + 1);
 
-    int ok = write_file_all(path, out, final_len);
+    int ok = write_file_atomic(path, out, final_len);
 
     free(out);
     free(added_buf);
@@ -201,9 +240,11 @@ int main(int argc, char **argv) {
         size_t cap = 64, n = 0;
         char **titles = malloc(cap * sizeof(char *));
         int *dones = malloc(cap * sizeof(int));
-        if (!titles || !dones) {
+        char **prios = malloc(cap * sizeof(char *));
+        if (!titles || !dones || !prios) {
             free(titles);
             free(dones);
+            free(prios);
             return 1;
         }
 
@@ -217,88 +258,107 @@ int main(int argc, char **argv) {
             if (r == 0) continue;
 
             int done_val = 0;
-            char *title_ptr = line;
-            /* فرمت اختیاری: true|عنوان یا false|عنوان یا 1|عنوان یا 0|عنوان */
-            if (strncmp(line, "true|", 5) == 0) {
+            char *cur_ptr = line;
+            if (strncmp(cur_ptr, "true|", 5) == 0) {
                 done_val = 1;
-                title_ptr = line + 5;
-            } else if (strncmp(line, "false|", 6) == 0) {
+                cur_ptr += 5;
+            } else if (strncmp(cur_ptr, "false|", 6) == 0) {
                 done_val = 0;
-                title_ptr = line + 6;
-            } else if (strncmp(line, "1|", 2) == 0) {
+                cur_ptr += 6;
+            } else if (strncmp(cur_ptr, "1|", 2) == 0) {
                 done_val = 1;
-                title_ptr = line + 2;
-            } else if (strncmp(line, "0|", 2) == 0) {
+                cur_ptr += 2;
+            } else if (strncmp(cur_ptr, "0|", 2) == 0) {
                 done_val = 0;
-                title_ptr = line + 2;
+                cur_ptr += 2;
+            }
+
+            char *prio_val = NULL;
+            char *sep_pos = strchr(cur_ptr, '|');
+            if (sep_pos) {
+                *sep_pos = '\0';
+                if (valid_priority(cur_ptr)) {
+                    prio_val = cur_ptr;
+                    cur_ptr = sep_pos + 1;
+                } else {
+                    *sep_pos = '|';
+                }
             }
 
             if (n == cap) {
                 cap *= 2;
                 char **t_tmp = realloc(titles, cap * sizeof(char *));
                 int *d_tmp = realloc(dones, cap * sizeof(int));
-                if (!t_tmp || !d_tmp) {
-                    for (size_t j = 0; j < n; j++) free(titles[j]);
-                    free(titles);
-                    free(dones);
-                    free(line);
+                char **p_tmp = realloc(prios, cap * sizeof(char *));
+                if (!t_tmp || !d_tmp || !p_tmp) {
+                    for (size_t j = 0; j < n; j++) { free(titles[j]); free(prios[j]); }
+                    free(titles); free(dones); free(prios); free(line);
                     return 1;
                 }
-                titles = t_tmp;
-                dones = d_tmp;
+                titles = t_tmp; dones = d_tmp; prios = p_tmp;
             }
-            titles[n] = strdup(title_ptr);
+
+            titles[n] = strdup(cur_ptr);
             dones[n] = done_val;
-            if (!titles[n]) {
-                for (size_t j = 0; j < n; j++) free(titles[j]);
-                free(titles);
-                free(dones);
-                free(line);
+            prios[n] = prio_val ? strdup(prio_val) : NULL;
+            if (!titles[n] || (prio_val && !prios[n])) {
+                for (size_t j = 0; j < n; j++) { free(titles[j]); free(prios[j]); }
+                free(titles[n]); free(prios[n]);
+                free(titles); free(dones); free(prios); free(line);
                 return 1;
             }
             n++;
         }
         free(line);
 
-        if (!append_tasks_to_json(path, titles, dones, n)) {
-            for (size_t j = 0; j < n; j++) free(titles[j]);
-            free(titles);
-            free(dones);
+        if (!append_tasks_to_json(path, titles, dones, (char *const *)prios, n)) {
+            for (size_t j = 0; j < n; j++) { free(titles[j]); free(prios[j]); }
+            free(titles); free(dones); free(prios);
             return 1;
         }
 
         printf("%zu تسک به‌صورت دسته‌ای اضافه شد.\n", n);
-        for (size_t j = 0; j < n; j++) free(titles[j]);
-        free(titles);
-        free(dones);
+        for (size_t j = 0; j < n; j++) { free(titles[j]); free(prios[j]); }
+        free(titles); free(dones); free(prios);
         return 0;
     }
 
-    if (argc < 3 || argc > 4) {
-        fprintf(stderr, "استفاده: %s <مسیر_json> <عنوان> [true|false] یا %s --batch <مسیر_json>\n", argv[0], argv[0]);
+    if (argc < 3 || argc > 5) {
+        fprintf(stderr, "استفاده: %s <مسیر_json> <عنوان> [true|false] [low|normal|high]\n", argv[0]);
         return 1;
     }
 
     const char *path = argv[1];
     const char *title = argv[2];
     int done_val = 0;
-    if (argc == 4) {
-        if (strcmp(argv[3], "true") == 0) done_val = 1;
-        else if (strcmp(argv[3], "false") == 0) done_val = 0;
-        else {
-            fprintf(stderr, "خطا: مقدار done باید true یا false باشد.\n");
+    const char *prio_val = NULL;
+
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "true") == 0) {
+            done_val = 1;
+        } else if (strcmp(argv[i], "false") == 0) {
+            done_val = 0;
+        } else if (valid_priority(argv[i])) {
+            prio_val = argv[i];
+        } else {
+            fprintf(stderr, "خطا: مقدار نامعتبر '%s' (مجاز: true/false یا low/normal/high).\n", argv[i]);
             return 1;
         }
     }
 
     char *single_title[1] = { (char *)title };
     int single_done[1] = { done_val };
-    if (!append_tasks_to_json(path, single_title, single_done, 1)) {
+    const char *single_prio[1] = { prio_val };
+    if (!append_tasks_to_json(path, single_title, single_done, (char *const *)single_prio, 1)) {
         return 1;
     }
 
     printf("تسک جدید اضافه شد: ");
     print_json_escaped(stdout, title);
-    printf(" (done=%s)\n", done_val ? "true" : "false");
+    if (prio_val) {
+        printf(" (done=%s, priority=%s)\n", done_val ? "true" : "false", prio_val);
+    } else {
+        printf(" (done=%s)\n", done_val ? "true" : "false");
+    }
     return 0;
 }

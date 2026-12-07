@@ -58,6 +58,11 @@ AGENT1_TASKS_FILE="$TMP_JSON" "$ROOT_DIR/agent1" edit 1 "تسک اول ویرا�
 "$TOOLS_DIR/task_validator_c11" "$TMP_JSON" >/dev/null
 "$TOOLS_DIR/task_reader_c11" --search "ویرایش‌شده" "$TMP_JSON" | grep -q "تسک اول ویرایش‌شده"
 
+# تست اولویت اختیاری و نگارش اتمی
+AGENT1_TASKS_FILE="$TMP_JSON" "$ROOT_DIR/agent1" add "تسک بحرانی هسته" false high >/dev/null
+"$TOOLS_DIR/task_validator_c11" "$TMP_JSON" >/dev/null
+[ "$("$TOOLS_DIR/task_reader_c11" --priority high --count "$TMP_JSON")" = "1" ]
+
 # تست موارد خطا
 if "$TOOLS_DIR/task_validator_c11" /nonexistent/path/tasks.json >/dev/null 2>&1; then
     echo "❌ خطا: انتظار خطا برای فایل ناموجود بود."

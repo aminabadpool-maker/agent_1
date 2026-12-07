@@ -16,9 +16,9 @@ usage() {
 استفاده: agent1 <دستور> [آرگومان‌ها]
 
 دستورها:
-  add <عنوان> [true|false]   افزودن تسک جدید
+  add <عنوان> [true|false] [low|normal|high]  افزودن تسک جدید با اولویت اختیاری
   batch                      افزودن دسته‌ای تسک‌ها از ورودی استاندارد (هر خط یک تسک یا [true|false|1|0]|عنوان)
-  list [--done|--todo|--count] [--search <متن>] [--ignore-case|-i]
+  list [--done|--todo|--count] [--search <متن>] [--ignore-case|-i] [--priority <low|normal|high>]
                              نمایش، جستجو یا شمارش تسک‌ها
   edit <شماره> <عنوان_جدید> ویرایش عنوان تسک موجود
   toggle <شماره> [true|false] تغییر وضعیت انجام شدن تسک
@@ -33,13 +33,9 @@ cmd="${1:-}"
 case "$cmd" in
     add)
         shift
-        [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { usage; exit 1; }
+        [ "$#" -ge 1 ] && [ "$#" -le 3 ] || { usage; exit 1; }
         ensure_tasks_file
-        if [ "$#" -eq 2 ]; then
-            "$TOOLS_DIR/task_add_c11" "$TASKS_FILE" "$1" "$2"
-        else
-            "$TOOLS_DIR/task_add_c11" "$TASKS_FILE" "$1"
-        fi
+        "$TOOLS_DIR/task_add_c11" "$TASKS_FILE" "$@"
         ;;
     batch)
         shift

@@ -33,15 +33,41 @@ static char *read_file_all(const char *path) {
     return buf;
 }
 
-static int write_file_all(const char *path, const char *data, size_t len) {
-    FILE *fp = fopen(path, "wb");
+#include <unistd.h>
+
+static int write_file_atomic(const char *path, const char *data, size_t len) {
+    size_t plen = strlen(path);
+    char *tmp_path = malloc(plen + 32);
+    if (!tmp_path) return 0;
+
+    snprintf(tmp_path, plen + 32, "%s.tmp.%ld.%d", path, (long)getpid(), rand());
+
+    FILE *fp = fopen(tmp_path, "wb");
     if (!fp) {
-        perror("fopen");
+        perror("fopen tmp");
+        free(tmp_path);
         return 0;
     }
+
     size_t n = fwrite(data, 1, len, fp);
-    fclose(fp);
-    return n == len;
+    int flushed = (fflush(fp) == 0);
+    int closed = (fclose(fp) == 0);
+
+    if (n != len || !flushed || !closed) {
+        unlink(tmp_path);
+        free(tmp_path);
+        return 0;
+    }
+
+    if (rename(tmp_path, path) != 0) {
+        perror("rename");
+        unlink(tmp_path);
+        free(tmp_path);
+        return 0;
+    }
+
+    free(tmp_path);
+    return 1;
 }
 
 static const char *skip_ws(const char *p) {
@@ -196,7 +222,7 @@ int main(int argc, char **argv) {
     out[pos++] = '\n';
     out[pos] = '\0';
 
-    if (!write_file_all(path, out, pos)) {
+    if (!write_file_atomic(path, out, pos)) {
         free(out);
         free(json);
         return 1;
