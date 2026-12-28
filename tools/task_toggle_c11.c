@@ -523,7 +523,75 @@ static int batch_toggle_json_buf(const char *path) {
     return rc;
 }
 
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+
+typedef struct {
+    int fd;
+} agent1_lock_t;
+
+static int agent1_lock_acquire_EX(const char *target_path, agent1_lock_t *lk) {
+    if (!target_path || !lk) return -1;
+    lk->fd = -1;
+
+    char lock_path[4096];
+    int n = snprintf(lock_path, sizeof(lock_path), "%s.lock", target_path);
+    if (n <= 0 || (size_t)n >= sizeof(lock_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    int fd = -1;
+    do {
+        fd = open(lock_path, O_CREAT | O_RDWR, 0666);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+
+    int rc;
+    do {
+        rc = flock(fd, LOCK_EX);
+    } while (rc != 0 && errno == EINTR);
+
+    if (rc != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+
+    lk->fd = fd;
+    return 0;
+}
+
+static void agent1_lock_release(agent1_lock_t *lk) {
+    if (!lk || lk->fd < 0) return;
+    int rc;
+    do {
+        rc = flock(lk->fd, LOCK_UN);
+    } while (rc != 0 && errno == EINTR);
+    close(lk->fd);
+    lk->fd = -1;
+}
+
+static agent1_lock_t *g_agent1_lock_ptr = NULL;
+static void agent1_lock_release_atexit(void) {
+    if (g_agent1_lock_ptr) {
+        agent1_lock_release(g_agent1_lock_ptr);
+        g_agent1_lock_ptr = NULL;
+    }
+}
+
+
 int main(int argc, char **argv) {
+    agent1_lock_t g_agent1_lock = { -1 };
+    if (argc >= 2 && agent1_lock_acquire_EX(argv[1], &g_agent1_lock) != 0) {
+        perror("flock");
+        return 1;
+    }
+    g_agent1_lock_ptr = &g_agent1_lock;
+    atexit(agent1_lock_release_atexit);
+
         if (argc == 3 && strcmp(argv[1], "--batch") == 0) {
         return batch_toggle_json_buf(argv[2]);
     }
