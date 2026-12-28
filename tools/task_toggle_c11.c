@@ -87,7 +87,447 @@ static int has_odd_backslashes(const char *start, const char *pos) {
     return (count % 2) != 0;
 }
 
+static char *read_entire_file(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        perror("fopen");
+        return NULL;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    long sz = ftell(fp);
+    if (sz < 0) {
+        fclose(fp);
+        return NULL;
+    }
+    rewind(fp);
+    size_t len = (size_t)sz;
+    char *buf = malloc(len + 1);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t n = (len > 0) ? fread(buf, 1, len, fp) : 0;
+    fclose(fp);
+    if (n != len) {
+        free(buf);
+        return NULL;
+    }
+    buf[len] = '\0';
+    *out_len = len;
+    return buf;
+}
+
+static const char *skip_ws_c(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+        p++;
+    }
+    return p;
+}
+
+static const char *skip_json_string(const char *p, const char *end) {
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    while (p < end) {
+        char c = *p++;
+        if (c == '\\') {
+            if (p >= end) return NULL;
+            p++;
+        } else if (c == '"') {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static const char *skip_json_value(const char *p, const char *end) {
+    p = skip_ws_c(p, end);
+    if (p >= end) return NULL;
+    if (*p == '"') return skip_json_string(p, end);
+    if (*p == '{' || *p == '[') {
+        char open_c = *p++;
+        char close_c = (open_c == '{') ? '}' : ']';
+        int depth = 1;
+        int in_str = 0;
+        while (p < end && depth > 0) {
+            char c = *p++;
+            if (in_str) {
+                if (c == '\\' && p < end) {
+                    p++;
+                } else if (c == '"') {
+                    in_str = 0;
+                }
+            } else {
+                if (c == '"') in_str = 1;
+                else if (c == open_c) depth++;
+                else if (c == close_c) depth--;
+            }
+        }
+        return (depth == 0) ? p : NULL;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return p;
+}
+
+static int apply_toggle_on_json(char **buf_ptr, size_t *len_ptr, int target_idx, int force_mode) {
+    char *buf = *buf_ptr;
+    size_t len = *len_ptr;
+    const char *p = skip_ws_c(buf, buf + len);
+    const char *end = buf + len;
+    if (p >= end || *p != '[') {
+        fprintf(stderr, "خطا: ساختار ریشه JSON باید آرایه '[' باشد.\n");
+        return -1;
+    }
+    p = skip_ws_c(p + 1, end);
+    int cur_idx = 0;
+
+    while (p < end && *p != ']') {
+        if (*p != '{') {
+            fprintf(stderr, "خطا: انتظار آبجکت '{' می‌رفت.\n");
+            return -1;
+        }
+        cur_idx++;
+        const char *obj_start = p;
+        p = skip_ws_c(p + 1, end);
+        int found_target = (cur_idx == target_idx);
+        int updated = 0;
+
+        while (p < end && *p != '}') {
+            if (*p != '"') {
+                const char *after = skip_json_value(p, end);
+                if (!after || after == p) return -1;
+                p = skip_ws_c(after, end);
+                if (p < end && *p == ',') p = skip_ws_c(p + 1, end);
+                continue;
+            }
+            const char *key_start = p + 1;
+            const char *key_end = skip_json_string(p, end);
+            if (!key_end) {
+                fprintf(stderr, "خطا: کلید JSON بسته نشده است.\n");
+                return -1;
+            }
+            size_t klen = (size_t)((key_end - 1) - key_start);
+            p = skip_ws_c(key_end, end);
+            if (p >= end || *p != ':') return -1;
+            p = skip_ws_c(p + 1, end);
+
+            if (found_target && klen == 4 && strncmp(key_start, "done", 4) == 0) {
+                int cur_bool = -1;
+                size_t tok_len = 0;
+                if ((size_t)(end - p) >= 4 && strncmp(p, "true", 4) == 0) {
+                    cur_bool = 1;
+                    tok_len = 4;
+                } else if ((size_t)(end - p) >= 5 && strncmp(p, "false", 5) == 0) {
+                    cur_bool = 0;
+                    tok_len = 5;
+                } else {
+                    fprintf(stderr, "خطا: تسک شماره %d کلید 'done' معتبر نداشت.\n", target_idx);
+                    return -1;
+                }
+                int next_bool = (force_mode == -1) ? (cur_bool ? 0 : 1) : force_mode;
+                const char *next_tok = next_bool ? "true" : "false";
+                size_t next_len = next_bool ? 4 : 5;
+                size_t off = (size_t)(p - buf);
+
+                if (next_len != tok_len) {
+                    size_t new_len = len - tok_len + next_len;
+                    char *new_buf = realloc(buf, new_len + 1);
+                    if (!new_buf) return -1;
+                    buf = new_buf;
+                    *buf_ptr = buf;
+                    end = buf + new_len;
+                    memmove(buf + off + next_len, buf + off + tok_len, len - (off + tok_len) + 1);
+                    len = new_len;
+                    *len_ptr = len;
+                    p = buf + off;
+                }
+                memcpy(buf + off, next_tok, next_len);
+                p += next_len;
+                updated = 1;
+                break;
+            } else {
+                const char *val_end = skip_json_value(p, end);
+                if (!val_end) return -1;
+                p = skip_ws_c(val_end, end);
+            }
+            if (p < end && *p == ',') {
+                p = skip_ws_c(p + 1, end);
+            }
+        }
+
+        if (found_target) {
+            if (!updated) {
+                fprintf(stderr, "خطا: تسک شماره %d کلید 'done' پیدا نشد.\n", target_idx);
+                return -1;
+            }
+            return 0;
+        }
+
+        /* رد شدن از بقیه آبجکت فعلی تا '}' */
+        int depth = 1;
+        int in_str = 0;
+        const char *q = (p > obj_start) ? p : obj_start + 1;
+        while (q < end && depth > 0) {
+            char c = *q++;
+            if (in_str) {
+                if (c == '\\' && q < end) q++;
+                else if (c == '"') in_str = 0;
+            } else {
+                if (c == '"') in_str = 1;
+                else if (c == '{') depth++;
+                else if (c == '}') depth--;
+            }
+        }
+        p = skip_ws_c(q, end);
+        if (p < end && *p == ',') {
+            p = skip_ws_c(p + 1, end);
+        }
+    }
+
+    fprintf(stderr, "خطا: تسک شماره %d پیدا نشد.\n", target_idx);
+    return -1;
+}
+
+#include <ctype.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef enum {
+    AGENT1_CTX_ARRAY = 0,
+    AGENT1_CTX_OBJECT_KEY = 1,
+    AGENT1_CTX_OBJECT_VAL = 2
+} agent1_ctx_kind_t;
+
+static bool agent1_is_valid_literal_token(const char *buf, size_t len, size_t *pos) {
+    size_t i = *pos;
+    if (i + 4 <= len && memcmp(buf + i, "true", 4) == 0)  { *pos = i + 4; return true; }
+    if (i + 4 <= len && memcmp(buf + i, "null", 4) == 0)  { *pos = i + 4; return true; }
+    if (i + 5 <= len && memcmp(buf + i, "false", 5) == 0) { *pos = i + 5; return true; }
+
+    size_t start = i;
+    if (buf[i] == '-') i++;
+    if (i >= len || !isdigit((unsigned char)buf[i])) return false;
+    if (buf[i] == '0') {
+        i++;
+    } else {
+        while (i < len && isdigit((unsigned char)buf[i])) i++;
+    }
+    if (i < len && buf[i] == '.') {
+        i++;
+        if (i >= len || !isdigit((unsigned char)buf[i])) return false;
+        while (i < len && isdigit((unsigned char)buf[i])) i++;
+    }
+    if (i < len && (buf[i] == 'e' || buf[i] == 'E')) {
+        i++;
+        if (i < len && (buf[i] == '+' || buf[i] == '-')) i++;
+        if (i >= len || !isdigit((unsigned char)buf[i])) return false;
+        while (i < len && isdigit((unsigned char)buf[i])) i++;
+    }
+    if (i == start) return false;
+    *pos = i;
+    return true;
+}
+
+static bool json_array_is_strict_valid(const char *buf, size_t len, int max_depth) {
+    if (max_depth < 1 || !buf) return false;
+
+    size_t i = 0;
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
+    if (i >= len || buf[i] != '[') return false;
+
+    agent1_ctx_kind_t *stack = (agent1_ctx_kind_t *)malloc((size_t)max_depth * sizeof(agent1_ctx_kind_t));
+    if (!stack) return false;
+
+    int depth = 0;
+    stack[depth++] = AGENT1_CTX_ARRAY;
+    i++;
+
+    bool in_str = false;
+    bool expect_elem = true;
+    bool after_comma = false;
+    bool saw_colon = false;
+
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c == 0) { free(stack); return false; }
+
+        if (in_str) {
+            if (c == '\\') {
+                i++;
+                if (i >= len) { free(stack); return false; }
+                unsigned char esc = (unsigned char)buf[i];
+                if (esc == 'u') {
+                    if (i + 4 >= len) { free(stack); return false; }
+                    for (int h = 1; h <= 4; h++) {
+                        unsigned char x = (unsigned char)buf[i + (size_t)h];
+                        bool hex = (x >= '0' && x <= '9') ||
+                                   (x >= 'a' && x <= 'f') ||
+                                   (x >= 'A' && x <= 'F');
+                        if (!hex) { free(stack); return false; }
+                    }
+                    i += 4;
+                } else if (!(esc == '"' || esc == '\\' || esc == '/' ||
+                             esc == 'b' || esc == 'f' || esc == 'n' ||
+                             esc == 'r' || esc == 't')) {
+                    free(stack);
+                    return false;
+                }
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+
+        agent1_ctx_kind_t top = stack[depth - 1];
+
+        if (c == ':') {
+            if (top != AGENT1_CTX_OBJECT_KEY || expect_elem || saw_colon) { free(stack); return false; }
+            stack[depth - 1] = AGENT1_CTX_OBJECT_VAL;
+            expect_elem = true;
+            saw_colon = true;
+            continue;
+        }
+        if (c == ',') {
+            if (expect_elem || after_comma) { free(stack); return false; }
+            after_comma = true;
+            expect_elem = true;
+            saw_colon = false;
+            if (top == AGENT1_CTX_OBJECT_VAL) stack[depth - 1] = AGENT1_CTX_OBJECT_KEY;
+            continue;
+        }
+        if (c == '"') {
+            if (!expect_elem) { free(stack); return false; }
+            in_str = true;
+            expect_elem = false;
+            after_comma = false;
+            continue;
+        }
+        if (c == '{') {
+            if (!expect_elem) { free(stack); return false; }
+            if (depth >= max_depth) { free(stack); return false; }
+            stack[depth++] = AGENT1_CTX_OBJECT_KEY;
+            expect_elem = true;
+            after_comma = false;
+            saw_colon = false;
+            continue;
+        }
+        if (c == '[') {
+            if (!expect_elem) { free(stack); return false; }
+            if (depth >= max_depth) { free(stack); return false; }
+            stack[depth++] = AGENT1_CTX_ARRAY;
+            expect_elem = true;
+            after_comma = false;
+            saw_colon = false;
+            continue;
+        }
+        if (c == '}') {
+            if (top != AGENT1_CTX_OBJECT_KEY && top != AGENT1_CTX_OBJECT_VAL) { free(stack); return false; }
+            if (after_comma) { free(stack); return false; }
+            depth--;
+            expect_elem = false;
+            after_comma = false;
+            saw_colon = false;
+            continue;
+        }
+        if (c == ']') {
+            if (top != AGENT1_CTX_ARRAY || after_comma) { free(stack); return false; }
+            depth--;
+            expect_elem = false;
+            after_comma = false;
+            saw_colon = false;
+            if (depth == 0) {
+                i++;
+                while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
+                free(stack);
+                return i == len;
+            }
+            continue;
+        }
+        if (top == AGENT1_CTX_OBJECT_KEY || !expect_elem) { free(stack); return false; }
+        size_t next_i = i;
+        if (!agent1_is_valid_literal_token(buf, len, &next_i)) { free(stack); return false; }
+        i = next_i - 1;
+        expect_elem = false;
+        after_comma = false;
+    }
+
+    free(stack);
+    return false;
+}
+
+static int batch_toggle_json_buf(const char *path) {
+    size_t len = 0;
+    char *buf = read_entire_file(path, &len);
+    if (!buf) return 1;
+
+    char line[512];
+    size_t applied = 0;
+    int rc = 0;
+
+    while (fgets(line, sizeof(line), stdin) != NULL) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (*s == '\0' || *s == '#') continue;
+
+        char *endptr = NULL;
+        long idx_long = strtol(s, &endptr, 10);
+        if (endptr == s || idx_long <= 0) {
+            fprintf(stderr, "خطا در خط batch (شماره تسک نامعتبر): %s", line);
+            rc = 1;
+            break;
+        }
+        int force_mode = -1;
+        char *rest = endptr;
+        while (*rest == ' ' || *rest == '\t') rest++;
+        if (*rest != '\0' && *rest != '\r' && *rest != '\n') {
+            char tok[32] = {0};
+            size_t i = 0;
+            while (rest[i] && rest[i] != ' ' && rest[i] != '\t' &&
+                   rest[i] != '\r' && rest[i] != '\n' && i + 1 < sizeof(tok)) {
+                tok[i] = rest[i];
+                i++;
+            }
+            if (strcmp(tok, "true") == 0) force_mode = 1;
+            else if (strcmp(tok, "false") == 0) force_mode = 0;
+            else {
+                fprintf(stderr, "خطا در خط batch (مقدار نامعتبر): %s", line);
+                rc = 1;
+                break;
+            }
+        }
+
+        if (apply_toggle_on_json(&buf, &len, (int)idx_long, force_mode) != 0) {
+            rc = 1;
+            break;
+        }
+        applied++;
+    }
+
+    if (rc == 0 && applied > 0) {
+        if (!json_array_is_strict_valid(buf, len, 64)) {
+            fprintf(stderr, "خطا: ساختار JSON خروجی نامعتبر یا ناقص است.\n");
+            rc = 1;
+        } else         if (!write_file_atomic(path, buf, len)) {
+            rc = 1;
+        }
+    }
+
+    free(buf);
+    return rc;
+}
+
 int main(int argc, char **argv) {
+        if (argc == 3 && strcmp(argv[1], "--batch") == 0) {
+        return batch_toggle_json_buf(argv[2]);
+    }
+
     if (argc < 3 || argc > 4) {
         fprintf(stderr, "استفاده: %s <مسیر_فایل_json> <شماره_تسک_از_۱> [true|false]\n", argv[0]);
         return 1;
@@ -206,6 +646,12 @@ int main(int argc, char **argv) {
                         memcpy(out + prefix_len + new_len, val + old_len, suffix_len);
                         out[out_len] = '\0';
 
+                        if (!json_array_is_strict_valid(out, out_len, 64)) {
+                            fprintf(stderr, "خطا: ساختار JSON خروجی نامعتبر یا ناقص است.\n");
+                            free(out);
+                            free(json);
+                            return 1;
+                        }
                         int ok = write_file_atomic(path, out, out_len);
                         free(out);
                         free(json);

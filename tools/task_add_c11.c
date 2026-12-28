@@ -150,6 +150,123 @@ static int valid_priority(const char *p) {
     return p && (strcmp(p, "low") == 0 || strcmp(p, "normal") == 0 || strcmp(p, "high") == 0);
 }
 
+#include <ctype.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef enum {
+    AGENT1_ADD_CTX_ARRAY = 0,
+    AGENT1_ADD_CTX_OBJECT_KEY = 1,
+    AGENT1_ADD_CTX_OBJECT_VAL = 2
+} agent1_add_ctx_kind_t;
+
+static bool agent1_add_is_valid_literal_token(const char *buf, size_t len, size_t *pos) {
+    size_t i = *pos;
+    if (i + 4 <= len && memcmp(buf + i, "true", 4) == 0)  { *pos = i + 4; return true; }
+    if (i + 4 <= len && memcmp(buf + i, "null", 4) == 0)  { *pos = i + 4; return true; }
+    if (i + 5 <= len && memcmp(buf + i, "false", 5) == 0) { *pos = i + 5; return true; }
+    size_t start = i;
+    if (buf[i] == '-') i++;
+    if (i >= len || !isdigit((unsigned char)buf[i])) return false;
+    if (buf[i] == '0') { i++; } else { while (i < len && isdigit((unsigned char)buf[i])) i++; }
+    if (i < len && buf[i] == '.') {
+        i++;
+        if (i >= len || !isdigit((unsigned char)buf[i])) return false;
+        while (i < len && isdigit((unsigned char)buf[i])) i++;
+    }
+    if (i < len && (buf[i] == 'e' || buf[i] == 'E')) {
+        i++;
+        if (i < len && (buf[i] == '+' || buf[i] == '-')) i++;
+        if (i >= len || !isdigit((unsigned char)buf[i])) return false;
+        while (i < len && isdigit((unsigned char)buf[i])) i++;
+    }
+    if (i == start) return false;
+    *pos = i;
+    return true;
+}
+
+static bool json_array_is_strict_valid(const char *buf, size_t len, int max_depth) {
+    if (max_depth < 1 || !buf) return false;
+    size_t i = 0;
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
+    if (i >= len || buf[i] != '[') return false;
+    agent1_add_ctx_kind_t *stack = (agent1_add_ctx_kind_t *)malloc((size_t)max_depth * sizeof(agent1_add_ctx_kind_t));
+    if (!stack) return false;
+    int depth = 0;
+    stack[depth++] = AGENT1_ADD_CTX_ARRAY;
+    i++;
+    bool in_str = false, expect_elem = true, after_comma = false, saw_colon = false;
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c == 0) { free(stack); return false; }
+        if (in_str) {
+            if (c == '\\') {
+                i++;
+                if (i >= len) { free(stack); return false; }
+                unsigned char esc = (unsigned char)buf[i];
+                if (esc == 'u') {
+                    if (i + 4 >= len) { free(stack); return false; }
+                    for (int h = 1; h <= 4; h++) {
+                        unsigned char x = (unsigned char)buf[i + (size_t)h];
+                        bool hex = (x >= '0' && x <= '9') || (x >= 'a' && x <= 'f') || (x >= 'A' && x <= 'F');
+                        if (!hex) { free(stack); return false; }
+                    }
+                    i += 4;
+                } else if (!(esc == '"' || esc == '\\' || esc == '/' || esc == 'b' ||
+                             esc == 'f' || esc == 'n' || esc == 'r' || esc == 't')) {
+                    free(stack); return false;
+                }
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        agent1_add_ctx_kind_t top = stack[depth - 1];
+        if (c == ':') {
+            if (top != AGENT1_ADD_CTX_OBJECT_KEY || expect_elem || saw_colon) { free(stack); return false; }
+            stack[depth - 1] = AGENT1_ADD_CTX_OBJECT_VAL; expect_elem = true; saw_colon = true; continue;
+        }
+        if (c == ',') {
+            if (expect_elem || after_comma) { free(stack); return false; }
+            after_comma = true; expect_elem = true; saw_colon = false;
+            if (top == AGENT1_ADD_CTX_OBJECT_VAL) stack[depth - 1] = AGENT1_ADD_CTX_OBJECT_KEY; continue;
+        }
+        if (c == '"') {
+            if (!expect_elem) { free(stack); return false; }
+            in_str = true; expect_elem = false; after_comma = false; continue;
+        }
+        if (c == '{') {
+            if (!expect_elem || depth >= max_depth) { free(stack); return false; }
+            stack[depth++] = AGENT1_ADD_CTX_OBJECT_KEY; expect_elem = true; after_comma = false; saw_colon = false; continue;
+        }
+        if (c == '[') {
+            if (!expect_elem || depth >= max_depth) { free(stack); return false; }
+            stack[depth++] = AGENT1_ADD_CTX_ARRAY; expect_elem = true; after_comma = false; saw_colon = false; continue;
+        }
+        if (c == '}') {
+            if ((top != AGENT1_ADD_CTX_OBJECT_KEY && top != AGENT1_ADD_CTX_OBJECT_VAL) || after_comma) { free(stack); return false; }
+            depth--; expect_elem = false; after_comma = false; saw_colon = false; continue;
+        }
+        if (c == ']') {
+            if (top != AGENT1_ADD_CTX_ARRAY || after_comma) { free(stack); return false; }
+            depth--; expect_elem = false; after_comma = false; saw_colon = false;
+            if (depth == 0) {
+                i++;
+                while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
+                free(stack); return i == len;
+            }
+            continue;
+        }
+        if (top == AGENT1_ADD_CTX_OBJECT_KEY || !expect_elem) { free(stack); return false; }
+        size_t next_i = i;
+        if (!agent1_add_is_valid_literal_token(buf, len, &next_i)) { free(stack); return false; }
+        i = next_i - 1; expect_elem = false; after_comma = false;
+    }
+    free(stack);
+    return false;
+}
+
 static int append_tasks_to_json(const char *path, char **titles, const int *dones,
                                 char *const *priorities, size_t count) {
     if (count == 0) return 1;
@@ -157,6 +274,11 @@ static int append_tasks_to_json(const char *path, char **titles, const int *done
     size_t len = 0;
     char *json = read_file_all(path, &len);
     if (!json) return 0;
+    if (!json_array_is_strict_valid(json, (size_t)(len), 64)) {
+        fprintf(stderr, "خطا: ساختار JSON ورودی نامعتبر یا ناقص است.\n");
+        free(json);
+        return 0;
+    }
 
     int only_ws = 1;
     for (size_t i = 0; i < len; i++) {
@@ -169,7 +291,7 @@ static int append_tasks_to_json(const char *path, char **titles, const int *done
         free(json);
         json = malloc(3);
         if (!json) return 0;
-        strcpy(json, "[]");
+        memcpy(json, "[]", sizeof("[]"));
         len = 2;
     }
 

@@ -246,6 +246,66 @@ static int extract_int_field(const char *buf, size_t start, size_t end, const ch
     return 0;
 }
 
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/stat.h>
+
+static int agent1_stat_signature(const char *file_path, uint64_t *out_size, int64_t *out_mtime) {
+    struct stat st;
+    if (!file_path || !out_size || !out_mtime) return 0;
+    if (stat(file_path, &st) != 0) return 0;
+    *out_size = (uint64_t)st.st_size;
+#if defined(__APPLE__)
+    *out_mtime = (int64_t)st.st_mtimespec.tv_sec;
+#else
+    *out_mtime = (int64_t)st.st_mtim.tv_sec;
+#endif
+    return 1;
+}
+
+static bool agent1_idx_is_fresh(const char *json_path, const char *idx_path) {
+    uint64_t j_size = 0, i_size = 0;
+    int64_t j_mtime = 0, i_mtime = 0;
+    if (!agent1_stat_signature(json_path, &j_size, &j_mtime)) return false;
+    if (!agent1_stat_signature(idx_path,  &i_size, &i_mtime)) return false;
+
+    FILE *fp = fopen(idx_path, "rb");
+    if (!fp) return false;
+
+    char hdr[256];
+    size_t n = fread(hdr, 1, sizeof(hdr) - 1, fp);
+    fclose(fp);
+    hdr[n] = '\0';
+
+    unsigned long long meta_size = 0;
+    long long meta_mtime = 0;
+    const char *p_sz = strstr(hdr, "size=");
+    const char *p_mt = strstr(hdr, "mtime=");
+    if (p_sz && p_mt) {
+        if (sscanf(p_sz, "size=%llu", &meta_size) == 1 &&
+            sscanf(p_mt, "mtime=%lld", &meta_mtime) == 1) {
+            if (meta_size != (unsigned long long)j_size || meta_mtime != (long long)j_mtime) {
+                return false;
+            }
+        }
+    }
+
+    if (i_mtime < j_mtime) return false;
+    (void)i_size;
+    return true;
+}
+
+static void agent1_check_sidecar_idx(const char *json_path) {
+    struct stat st_idx;
+    char idx_path[4096];
+    int n = snprintf(idx_path, sizeof(idx_path), "%s.idx", json_path);
+    if (n <= 0 || (size_t)n >= sizeof(idx_path)) return;
+    if (stat(idx_path, &st_idx) != 0) return;
+    if (!agent1_idx_is_fresh(json_path, idx_path)) {
+        fprintf(stderr, "WARN: STALE_IDX_Q2 ignored sidecar index (%s); direct JSON scan active\n", idx_path);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <tasks.json> [--search q] [--todo|--done] [--priority p] [--count]\n", argv[0]);
@@ -253,6 +313,7 @@ int main(int argc, char **argv) {
     }
 
     const char *path = argv[1];
+    agent1_check_sidecar_idx(path);
     const char *search_q = NULL;
     const char *prio_q = NULL;
     int filter_todo = 0;
@@ -340,7 +401,7 @@ int main(int argc, char **argv) {
                 extract_int_field(buf, obj_start, obj_end, "id", &id);
                 extract_bool_field(buf, obj_start, obj_end, "done", &done);
                 extract_str_field_fixed(buf, obj_start, obj_end, "priority", prio, sizeof(prio));
-                if (prio[0] == '\0') strcpy(prio, "normal");
+                if (prio[0] == '\0') { memcpy(prio, "normal", sizeof("normal")); }
 
                 if (filter_todo && done) continue;
                 if (filter_done && !done) continue;
