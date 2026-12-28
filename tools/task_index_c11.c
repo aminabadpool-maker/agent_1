@@ -150,7 +150,32 @@ static int index_is_fresh(const char *json_path, const char *idx_path, size_t *o
 
     long long r_size = -1, r_mtime = -1;
     size_t r_total = 0;
-    int ok = (fscanf(fp, "v=1\nsize=%lld\nmtime=%lld\ntotal=%zu\n", &r_size, &r_mtime, &r_total) == 3);
+    char hdr[512];
+    size_t nread = fread(hdr, 1, sizeof(hdr) - 1, fp);
+    hdr[nread] = '\0';
+
+    int ok = 0;
+    const char *p_ver = hdr;
+    if (strncmp(p_ver, "v=1\n", 4) == 0) {
+        const char *s_pos = strstr(p_ver + 4, "size=");
+        const char *m_pos = strstr(p_ver + 4, "mtime=");
+        const char *t_pos = strstr(p_ver + 4, "total=");
+        if (s_pos && m_pos && t_pos && s_pos < m_pos && m_pos < t_pos) {
+            char *e1 = NULL, *e2 = NULL, *e3 = NULL;
+            long long v_size = strtoll(s_pos + 5, &e1, 10);
+            long long v_mtime = strtoll(m_pos + 6, &e2, 10);
+            unsigned long long v_total = strtoull(t_pos + 6, &e3, 10);
+            if (e1 != s_pos + 5 && e2 != m_pos + 6 && e3 != t_pos + 6 &&
+                (*e1 == '\n' || *e1 == '\r') &&
+                (*e2 == '\n' || *e2 == '\r') &&
+                (*e3 == '\n' || *e3 == '\r' || *e3 == '\0')) {
+                r_size = v_size;
+                r_mtime = v_mtime;
+                r_total = (size_t)v_total;
+                ok = 1;
+            }
+        }
+    }
     fclose(fp);
 
     if (!ok) return 0;
